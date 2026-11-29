@@ -115,32 +115,121 @@ export function timingCallsByAt(entries: readonly SessionEntry[]): Map<number, T
   return calls;
 }
 
-function outputTokens(message: { usage?: { output?: unknown } }): number | undefined {
-  const output = message.usage?.output;
+function outputTokens(message: { usage?: { output?: unknown; billed?: { output?: unknown }; carried?: unknown } }): number | undefined {
+  if (message.usage?.carried === true) return undefined;
+  const output = message.usage?.billed?.output ?? message.usage?.output;
   return typeof output === "number" && Number.isFinite(output) && output > 0 ? output : undefined;
+}
+
+/** True for an intermediate antigravity toolUse step whose turn usage settles on the closing message. */
+export function isDeferredToolStep(message: {
+  provider?: unknown;
+  stopReason?: unknown;
+  usage?: {
+    input?: unknown;
+    output?: unknown;
+    cacheRead?: unknown;
+    cacheWrite?: unknown;
+    totalTokens?: unknown;
+    billed?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown };
+    cost?: { total?: unknown };
+  };
+}): boolean {
+  if (message.provider !== "antigravity" || message.stopReason !== "toolUse") return false;
+  const u = message.usage;
+  if (!u) return false;
+  const b = u.billed;
+  return !(u.input || u.output || u.cacheRead || u.cacheWrite || u.totalTokens
+    || u.cost?.total || b?.input || b?.output || b?.cacheRead || b?.cacheWrite);
 }
 
 /** Whole-file fold; output tokens come from the matching assistant message's usage. */
 export function foldModelTiming(entries: readonly SessionEntry[]): ModelTiming {
+  const callsByAt = timingCallsByAt(entries);
   const outputByTimestamp = new Map<number, number>();
+  const genExtraByAt = new Map<number, number>();
+  const pendingById = new Map<string, { modelKey: string; gen: number }>();
+  let linearPending: { modelKey: string; gen: number } | undefined;
   for (const entry of entries) {
-    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    const id = "id" in entry && typeof entry.id === "string" ? entry.id : undefined;
+    const hasParent = "parentId" in entry;
+    const parentId = hasParent && typeof entry.parentId === "string" ? entry.parentId : null;
+    const inherited = hasParent ? (parentId ? pendingById.get(parentId) : undefined) : linearPending;
+    if (entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "assistant")) {
+      if (id && inherited) pendingById.set(id, inherited);
+      if (!hasParent) linearPending = inherited;
+      continue;
+    }
+    if (entry.message.role === "user") {
+      if (!hasParent) linearPending = undefined;
+      continue;
+    }
+    const modelKey = `${entry.message.provider ?? ""}\0${entry.message.model ?? ""}`;
+    const pendingGen = inherited?.modelKey === modelKey ? inherited.gen : 0;
+    const ts = entry.message.timestamp;
+    if (isDeferredToolStep(entry.message)) {
+      const call = typeof ts === "number" ? callsByAt.get(ts) : undefined;
+      const next = { modelKey, gen: pendingGen + (call?.gen ?? 0) };
+      if (id) pendingById.set(id, next);
+      if (!hasParent) linearPending = next;
+      continue;
+    }
     const output = outputTokens(entry.message);
-    if (typeof entry.message.timestamp === "number" && output !== undefined) outputByTimestamp.set(entry.message.timestamp, output);
+    if (typeof ts === "number" && output !== undefined) {
+      outputByTimestamp.set(ts, output);
+      if (pendingGen > 0) genExtraByAt.set(ts, (genExtraByAt.get(ts) ?? 0) + pendingGen);
+    }
+    if (!hasParent) linearPending = undefined;
   }
   const timing = emptyModelTiming();
-  for (const call of timingCallsByAt(entries).values()) addCall(timing, call, outputByTimestamp.get(call.at));
+  for (const call of callsByAt.values()) {
+    const extra = genExtraByAt.get(call.at) ?? 0;
+    addCall(timing, extra > 0 ? { ...call, gen: call.gen + extra } : call, outputByTimestamp.get(call.at));
+  }
   return timing;
 }
 
 /** One reply group (a prompt's assistant calls): the session math over just these calls. */
-export function turnModelTiming(messages: readonly { modelTiming?: TimingCall; usage?: { output?: unknown } }[]): ModelTiming | null {
+export function turnModelTiming(messages: readonly {
+  modelTiming?: TimingCall;
+  stopReason?: unknown;
+  provider?: string;
+  model?: string;
+  usage?: {
+    input?: unknown;
+    output?: unknown;
+    cacheRead?: unknown;
+    cacheWrite?: unknown;
+    totalTokens?: unknown;
+    billed?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown };
+    carried?: unknown;
+    cost?: { total?: unknown };
+  };
+}[]): ModelTiming | null {
   let timing: ModelTiming | null = null;
+  let pendingGen = 0;
+  let pendingKey = "";
   for (const message of messages) {
+    const key = `${message.provider ?? ""}\0${message.model ?? ""}`;
+    if (key !== pendingKey) {
+      pendingGen = 0;
+      pendingKey = key;
+    }
     const call = message.modelTiming;
-    if (!call) continue;
-    timing ??= emptyModelTiming();
-    addCall(timing, call, outputTokens(message));
+    if (isDeferredToolStep(message)) {
+      if (call) {
+        timing ??= emptyModelTiming();
+        addCall(timing, call, undefined);
+        pendingGen += call.gen;
+      }
+      continue;
+    }
+    const output = outputTokens(message);
+    if (call) {
+      timing ??= emptyModelTiming();
+      addCall(timing, pendingGen > 0 && output !== undefined ? { ...call, gen: call.gen + pendingGen } : call, output);
+    }
+    pendingGen = 0;
   }
   return timing;
 }

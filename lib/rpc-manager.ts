@@ -1509,6 +1509,7 @@ export class AgentSessionWrapper {
         const fileStats = computeSessionStats(this.inner.sessionManager.getEntries() as never);
         return {
           ...this.inner.getSessionStats(),
+          tokens: fileStats.tokens,
           costs: fileStats.costs,
           timing: fileStats.timing,
           sessionName: this.inner.sessionManager.getSessionName(),

@@ -4,8 +4,19 @@ import { join } from "path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { sessionPathKey } from "./session-path";
-import { MIN_DECODE_MS, MODEL_TIMING_TYPE, parseTimingCalls, type TimingCall } from "./model-timing";
+import { MIN_DECODE_MS, MODEL_TIMING_TYPE, isDeferredToolStep, parseTimingCalls, type TimingCall } from "./model-timing";
+import { billedTokens } from "./session-stats";
 import { dayKey } from "./usage-view";
+
+/** Legacy antigravity rows (before `usage.billed`) recorded scaled prompt tokens alongside unscaled per-class costs. */
+export interface LegacyScaledPrompt {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  costInput: number;
+  costCacheRead: number;
+  costCacheWrite: number;
+}
 
 /** Token usage of one local day × hour × provider × model within one session file. */
 export interface UsageRow {
@@ -21,6 +32,8 @@ export interface UsageRow {
   cacheWrite: number;
   /** Cost pi recorded at write time; only a fallback when no current price is known. */
   recordedCost: number;
+  /** Present only for legacy antigravity messages without `usage.billed`, to recover unscaled prompt totals. */
+  legacyScaled?: LegacyScaledPrompt;
   /** pi-web `model-timing` sums (lib/model-timing.ts); absent on rows without recorded calls. */
   timing?: UsageTiming;
 }
@@ -91,29 +104,55 @@ export function summarizeSessionUsage(text: string): SessionUsage {
   if (!Number.isFinite(start)) return { cwd, rows: [] };
 
   const rows = new Map<string, UsageRow>();
-  // Timing entries follow their messages: join them by `message.timestamp` after the pass.
-  const messagesByAt = new Map<number, { row: UsageRow; output: number | undefined }>();
+  // Timing entries follow their messages: join them by `message.timestamp` after the pass,
+  // carrying antigravity deferred toolUse decode time along each branch's parent chain.
+  type TimingStep =
+    | { kind: "user"; id?: string; hasParent: boolean }
+    | { kind: "passthrough"; id: string; parentId: string | null }
+    | { kind: "assistant"; id?: string; hasParent: boolean; parentId: string | null; at?: number; row: UsageRow; modelKey: string; deferred: boolean; output: number | undefined };
+  const steps: TimingStep[] = [];
   const calls: TimingCall[] = [];
+  let sawDeferred = false;
   for (const line of lines) {
     if (line.includes(`"${MODEL_TIMING_TYPE}"`)) {
       try {
-        const entry = JSON.parse(line) as { type?: string; customType?: string; data?: unknown };
+        const entry = JSON.parse(line) as { type?: string; customType?: string; id?: string; parentId?: string | null; data?: unknown };
         if (entry.type === "custom" && entry.customType === MODEL_TIMING_TYPE) calls.push(...parseTimingCalls(entry.data));
+        if (sawDeferred && typeof entry.id === "string") {
+          steps.push({ kind: "passthrough", id: entry.id, parentId: typeof entry.parentId === "string" ? entry.parentId : null });
+        }
       } catch {
         // skip a torn line
       }
       continue;
     }
-    if (!line.includes('"usage"')) continue;
-    let entry: { timestamp?: string; message?: Record<string, unknown> };
+    const hasUsage = line.includes('"usage"');
+    const maybeUser = line.includes('"role":"user"') || line.includes('"role": "user"');
+    if (!hasUsage && !maybeUser && !sawDeferred) continue;
+    let entry: { type?: string; id?: string; parentId?: string | null; timestamp?: string; message?: Record<string, unknown> };
     try {
       entry = JSON.parse(line);
     } catch {
       continue;
     }
+    const id = typeof entry.id === "string" ? entry.id : undefined;
+    const hasParent = "parentId" in entry;
+    const parentId = hasParent && typeof entry.parentId === "string" ? entry.parentId : null;
     const message = entry.message;
-    const usage = message?.usage as Partial<UsagePrice> & { cost?: { total?: number } } | undefined;
-    if (message?.role !== "assistant" || !usage) continue;
+    if (message?.role === "user") {
+      steps.push({ kind: "user", id, hasParent });
+      continue;
+    }
+    const usage = hasUsage ? message?.usage as Partial<UsagePrice> & {
+      totalTokens?: number;
+      billed?: Partial<UsagePrice>;
+      carried?: boolean;
+      cost?: Partial<UsagePrice> & { total?: number };
+    } | undefined : undefined;
+    if (message?.role !== "assistant" || !usage) {
+      if (sawDeferred && id) steps.push({ kind: "passthrough", id, parentId });
+      continue;
+    }
     const ts = typeof message.timestamp === "number" ? message.timestamp : Date.parse(entry.timestamp ?? "");
     if (!Number.isFinite(ts) || ts < start) continue;
 
@@ -123,34 +162,86 @@ export function summarizeSessionUsage(text: string): SessionUsage {
     const provider = String(message.provider ?? "");
     const model = String(message.model ?? "");
     const key = `${day}\0${hour}\0${provider}\0${model}`;
+    const deferred = isDeferredToolStep({ provider, stopReason: message.stopReason, usage });
+    if (deferred) sawDeferred = true;
+    const tokens = billedTokens(usage);
     let row = rows.get(key);
     if (!row) {
       row = { day, hour, provider, model, messages: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, recordedCost: 0 };
       rows.set(key, row);
     }
-    row.messages += 1;
-    row.input += usage.input ?? 0;
-    row.output += usage.output ?? 0;
-    row.cacheRead += usage.cacheRead ?? 0;
-    row.cacheWrite += usage.cacheWrite ?? 0;
-    row.recordedCost += usage.cost?.total ?? 0;
-    if (typeof message.timestamp === "number") {
-      messagesByAt.set(message.timestamp, { row, output: typeof usage.output === "number" && Number.isFinite(usage.output) && usage.output > 0 ? usage.output : undefined });
+    if (!deferred) {
+      row.messages += 1;
+      row.input += tokens.input;
+      row.output += tokens.output;
+      row.cacheRead += tokens.cacheRead;
+      row.cacheWrite += tokens.cacheWrite;
+      row.recordedCost += usage.cost?.total ?? 0;
+      if (provider === "antigravity" && !usage.billed && usage.cost
+        && ((usage.cost.input ?? 0) > 0 || (usage.cost.cacheRead ?? 0) > 0 || (usage.cost.cacheWrite ?? 0) > 0)) {
+        const legacy = row.legacyScaled ??= { input: 0, cacheRead: 0, cacheWrite: 0, costInput: 0, costCacheRead: 0, costCacheWrite: 0 };
+        legacy.input += tokens.input;
+        legacy.cacheRead += tokens.cacheRead;
+        legacy.cacheWrite += tokens.cacheWrite;
+        legacy.costInput += usage.cost.input ?? 0;
+        legacy.costCacheRead += usage.cost.cacheRead ?? 0;
+        legacy.costCacheWrite += usage.cost.cacheWrite ?? 0;
+      }
     }
+    steps.push({
+      kind: "assistant",
+      id,
+      hasParent,
+      parentId,
+      at: typeof message.timestamp === "number" ? message.timestamp : undefined,
+      row,
+      modelKey: `${provider}\0${model}`,
+      deferred,
+      output: !deferred && !usage.carried && Number.isFinite(tokens.output) && tokens.output > 0 ? tokens.output : undefined,
+    });
   }
   // A fork's copied calls match no counted message (those predate the header) and drop out.
-  for (const call of calls) {
-    const message = messagesByAt.get(call.at);
-    if (!message) continue;
-    const timing = message.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
-    timing.calls += 1;
-    timing.ttftMs += call.ttft;
-    if (message.output !== undefined && call.gen >= MIN_DECODE_MS) {
-      timing.genMs += call.gen;
-      timing.genTokens += message.output;
+  const callsByAt = new Map<number, TimingCall>();
+  for (const call of calls) callsByAt.set(call.at, call);
+  const pendingById = new Map<string, { modelKey: string; gen: number }>();
+  let linearPending: { modelKey: string; gen: number } | undefined;
+  for (const step of steps) {
+    if (step.kind === "user") {
+      if (!step.hasParent) linearPending = undefined;
+      continue;
     }
+    if (step.kind === "passthrough") {
+      const inherited = step.parentId ? pendingById.get(step.parentId) : undefined;
+      if (inherited) pendingById.set(step.id, inherited);
+      continue;
+    }
+    const inherited = step.hasParent ? (step.parentId ? pendingById.get(step.parentId) : undefined) : linearPending;
+    const pendingGen = inherited?.modelKey === step.modelKey ? inherited.gen : 0;
+    const call = step.at !== undefined ? callsByAt.get(step.at) : undefined;
+    if (step.deferred) {
+      if (call) {
+        const timing = step.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
+        timing.calls += 1;
+        timing.ttftMs += call.ttft;
+      }
+      const next = { modelKey: step.modelKey, gen: pendingGen + (call?.gen ?? 0) };
+      if (step.id) pendingById.set(step.id, next);
+      if (!step.hasParent) linearPending = next;
+      continue;
+    }
+    if (call) {
+      const timing = step.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
+      timing.calls += 1;
+      timing.ttftMs += call.ttft;
+      const totalGen = call.gen + pendingGen;
+      if (step.output !== undefined && totalGen >= MIN_DECODE_MS) {
+        timing.genMs += totalGen;
+        timing.genTokens += step.output;
+      }
+    }
+    if (!step.hasParent) linearPending = undefined;
   }
-  return { cwd, rows: [...rows.values()] };
+  return { cwd, rows: [...rows.values()].filter((row) => row.messages > 0 || row.timing !== undefined) };
 }
 
 /**
@@ -186,15 +277,28 @@ export function buildUsageRecords(
         };
         records.set(key, record);
       }
+      let input = row.input;
+      let cacheRead = row.cacheRead;
+      let cacheWrite = row.cacheWrite;
+      if (price && row.legacyScaled) {
+        const recover = (total: number, scaled: number, recordedClassCost: number, unitPrice: number) => {
+          if (unitPrice <= 0 || recordedClassCost <= 0) return total;
+          const restored = Math.round((recordedClassCost / unitPrice) * 1e6);
+          return Math.max(0, total - scaled + restored);
+        };
+        input = recover(input, row.legacyScaled.input, row.legacyScaled.costInput, price.input);
+        cacheRead = recover(cacheRead, row.legacyScaled.cacheRead, row.legacyScaled.costCacheRead, price.cacheRead);
+        cacheWrite = recover(cacheWrite, row.legacyScaled.cacheWrite, row.legacyScaled.costCacheWrite, price.cacheWrite);
+      }
       record.messages += row.messages;
-      record.input += row.input;
+      record.input += input;
       record.output += row.output;
-      record.cacheRead += row.cacheRead;
-      record.cacheWrite += row.cacheWrite;
+      record.cacheRead += cacheRead;
+      record.cacheWrite += cacheWrite;
       record.cost += price
-        ? (row.input * price.input + row.output * price.output + row.cacheRead * price.cacheRead + row.cacheWrite * price.cacheWrite) / 1e6
+        ? (input * price.input + row.output * price.output + cacheRead * price.cacheRead + cacheWrite * price.cacheWrite) / 1e6
         : row.recordedCost;
-      if (!price && row.recordedCost === 0) record.unpriced += row.messages;
+      if (!price && row.recordedCost === 0 && row.messages > 0) record.unpriced += row.messages;
       if (row.timing) {
         record.timedCalls += row.timing.calls;
         record.ttftMs += row.timing.ttftMs;
@@ -216,7 +320,7 @@ const CACHE_VERSION = 2;
  * model timing was read; files with either missing get rescanned. No version bump for `timed`: the
  * installed service shares this file and drops a cache of a newer version, deleted sessions included.
  */
-interface CacheEntry { size: number; mtimeMs: number; cwd?: string; timed?: true; rows: UsageRow[] }
+interface CacheEntry { size: number; mtimeMs: number; cwd?: string; timed?: true; billed?: true; rows: UsageRow[] }
 
 interface ScanState {
   done: number;
@@ -256,12 +360,19 @@ function getCache(): Map<string, CacheEntry> {
 
 /** The dev server and the installed service share this file; keep what the other one recorded. */
 function persistCache(cache: Map<string, CacheEntry>): void {
-  for (const [path, entry] of readCacheFile()) if (!cache.has(path)) cache.set(path, entry);
+  for (const [path, entry] of readCacheFile()) {
+    const current = cache.get(path);
+    if (!current || (entry.billed === true && current.billed !== true && entry.size === current.size && entry.mtimeMs === current.mtimeMs)) {
+      cache.set(path, entry);
+    }
+  }
   writePrivateFileAtomicSync(cachePath(), JSON.stringify({ version: CACHE_VERSION, files: Object.fromEntries(cache) }));
 }
 
 const isFresh = (entry: CacheEntry | undefined, size: number, mtimeMs: number) =>
-  entry !== undefined && entry.cwd !== undefined && entry.timed === true && entry.size === size && entry.mtimeMs === mtimeMs;
+  entry !== undefined && entry.cwd !== undefined && entry.timed === true
+  && (entry.billed === true || !entry.rows.some((row) => row.provider === "antigravity"))
+  && entry.size === size && entry.mtimeMs === mtimeMs;
 
 /** Every session file, including runs that extensions nest below a session's directory. */
 async function listSessionFiles(): Promise<string[]> {
@@ -288,7 +399,7 @@ async function scanUsage(state: ScanState, markPlanned: () => void): Promise<voi
   markPlanned();
   for (const file of stale) {
     try {
-      cache.set(file.key, { size: file.size, mtimeMs: file.mtimeMs, timed: true, ...summarizeSessionUsage(await readFile(file.path, "utf8")) });
+      cache.set(file.key, { size: file.size, mtimeMs: file.mtimeMs, timed: true, billed: true, ...summarizeSessionUsage(await readFile(file.path, "utf8")) });
     } catch {
       // vanished mid-scan
     }
@@ -323,7 +434,7 @@ export function recordUsageBeforeDelete(paths: readonly string[]): void {
     const key = sessionPathKey(path);
     const { size, mtimeMs } = statSync(path);
     if (isFresh(cache.get(key), size, mtimeMs)) continue;
-    cache.set(key, { size, mtimeMs, timed: true, ...summarizeSessionUsage(readFileSync(path, "utf8")) });
+    cache.set(key, { size: size, mtimeMs, timed: true, billed: true, ...summarizeSessionUsage(readFileSync(path, "utf8")) });
     changed = true;
   }
   if (changed) persistCache(cache);
