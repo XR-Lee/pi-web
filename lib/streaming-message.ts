@@ -9,6 +9,19 @@ import type {
 
 export type { ClientAssistantMessageEvent } from "./agent-event-wire";
 
+// Paint all older events now; only the newest text may spill into later frames.
+export function splitTextFrame(events: ClientAssistantMessageEvent[]) {
+  const index = events.length - 1;
+  const last = events[index];
+  if (last?.type !== "text_delta" || last.delta.length <= 8) return;
+  // Keep at most twelve extra frames even for a very large chunk.
+  let cut = Math.max(8, last.delta.length - 12 * 8);
+  if (last.delta.charCodeAt(cut - 1) >= 0xd800 && last.delta.charCodeAt(cut - 1) <= 0xdbff) cut++;
+  if (cut === last.delta.length) return;
+  events[index] = { ...last, delta: last.delta.slice(0, cut) };
+  return { ...last, delta: last.delta.slice(cut) };
+}
+
 export interface StreamingState {
   isStreaming: boolean;
   streamingMessage: AssistantMessage | null;

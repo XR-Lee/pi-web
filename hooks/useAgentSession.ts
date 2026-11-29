@@ -44,6 +44,7 @@ import {
   INITIAL_STREAMING_STATE,
   applyThinkingTimings,
   streamReducer,
+  splitTextFrame,
   type ClientAssistantMessageEvent,
 } from "@/lib/streaming-message";
 import { PromptRunGate, dispatchBashRun, dispatchPromptRun, resolveStopCommand } from "@/lib/prompt-run-control";
@@ -489,6 +490,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const pendingScrollToBottomRef = useRef(false);
   const isNearBottomRef = useRef(!opts.deferInitialScroll);
   const previousScrollTopRef = useRef(0);
+  const smoothTextRef = useRef(false);
   const streamDeltaFrameRef = useRef<number | null>(null);
   const pendingStreamDeltasRef = useRef<ClientAssistantMessageEvent[]>([]);
   const executeBashRef = useRef<(command: string, excludeFromContext: boolean) => Promise<void> | undefined>(undefined);
@@ -1325,11 +1327,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const queueStreamDelta = useCallback((event: ClientAssistantMessageEvent) => {
     pendingStreamDeltasRef.current.push(event);
     if (streamDeltaFrameRef.current !== null) return;
-    streamDeltaFrameRef.current = requestAnimationFrame(() => {
-      streamDeltaFrameRef.current = null;
-      flushStreamDeltas();
-    });
-  }, [flushStreamDeltas]);
+    function paint() {
+      const events = pendingStreamDeltasRef.current;
+      const tail = smoothTextRef.current && splitTextFrame(events);
+      pendingStreamDeltasRef.current = tail ? [tail] : [];
+      streamDeltaFrameRef.current = tail ? requestAnimationFrame(paint) : null;
+      dispatch({ type: "deltas", events });
+    }
+    streamDeltaFrameRef.current = requestAnimationFrame(paint);
+  }, []);
 
   const settleUiStage = useCallback(() => {
     flushStreamDeltas();
@@ -1828,6 +1834,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           const msg = event.message as AgentMessage | undefined;
           if (msg?.role === "user") break;
           if (msg?.role === "assistant") {
+            smoothTextRef.current = msg.provider === "antigravity"
+              && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
             dispatch({ type: "snapshot", message: msg });
             if (msg.content.length > 0) setAgentPhase(null);
           } else if (msg) {
