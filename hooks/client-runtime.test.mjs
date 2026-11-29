@@ -30,6 +30,7 @@ function uiHarness() {
     promptRunIdRef: ref(0),
     setToolClocks: (update) => { clocks = typeof update === "function" ? update(clocks) : update; },
     applyToolClockEvent, endedToolClocks, setActiveToolResults: noop, onToolEnd: noop,
+    pendingToolProgressRef: ref(new Map()),
   };
   const request = evaluate(between("  const handleExtensionUiRequest", "  const flushStreamDeltas"), bindings, "return handleExtensionUiRequest;");
   const event = (event) => evaluate(`switch (event.type) { ${between('      case "connected":', '      case "agent_start":')} ${between('      case "tool_execution_start":', '      case "queue_update":')} ${between('      case "extension_ui_closed":', '\n    }\n  }, [addNotice, opts.chatInputRef, applyContextUsage')} }`, { ...bindings, event });
@@ -245,6 +246,7 @@ function eventStreamGraceHarness(t, loadSession = noop) {
     eventStreamGraceTimerRef: ref(null), eventStreamGraceGenerationRef: ref(0), eventStreamGraceActiveRef: ref(false),
     sdkAgentActiveRef: ref(false), rpcPromptPendingRef: ref(false), agentRunningRef: ref(false),
     setAgentRunning: noop, setAgentPhase: noop, setIsCompacting: noop,
+    toolProgressFrameRef: ref(null), pendingToolProgressRef: ref(new Map()),
     streamDeltaFrameRef: ref(null), pendingStreamDeltasRef: ref([]), bashRecoveryIdRef: ref(0),
     promptRunIdRef: ref(1), optimisticUserMessageKeyRef: ref(null),
     recoverUnconfirmedPrompt: noop, loadSession, settleUiStage: noop, notifyPromptStage: noop, onAgentEnd: noop,

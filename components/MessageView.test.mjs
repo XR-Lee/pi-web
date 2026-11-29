@@ -11,6 +11,7 @@ const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const {
   MessageView,
+  SplitDiffFiles,
   ToolCallBlock,
   ThinkingBlock,
   getToolCallInputText,
@@ -20,6 +21,21 @@ const {
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { splitFinalAssistantBlocks } = await jiti.import("@/lib/message-display");
 const source = await readFile(new URL("./MessageView.tsx", import.meta.url), "utf8");
+
+test("chat diff counts the visible page across files, not per file", () => {
+  const file = (name, count) => ({ newPath: name, rows: Array.from({ length: count }, (_, i) => ({
+    type: "line", left: { type: "empty", text: "" }, right: { type: "added", text: name + i },
+  })) });
+  const render = (count) => renderToStaticMarkup(React.createElement(I18nProvider, null,
+    React.createElement(SplitDiffFiles, { files: [file("first", 399), file("second", count)] })));
+  const small = render(401);
+  assert.match(small, /second400/);
+  assert.doesNotMatch(small, /Show more/);
+  const large = render(402);
+  assert.match(large, /second0/);
+  assert.doesNotMatch(large, /second1/);
+  assert.match(large, /Showing 400 \/ 801 lines/);
+});
 
 test("stopped replies keep one footer through answer/process partitioning", async () => {
   const { partitionAssistantMessage } = await jiti.import("@/lib/message-display");

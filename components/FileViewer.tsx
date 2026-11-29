@@ -426,6 +426,11 @@ function DiffView({ patch, split, onSplitChange, wrapLines: preferWrap, language
   const diff = useMemo(() => parseUnifiedPatch(patch)?.flatMap((file) => file.rows) ?? [], [patch]);
   const metadata = useMemo(() => diffMetadataLines(patch), [patch]);
   const lineCount = useMemo(() => diff.reduce((n, row) => n + (row.type === "line" && row.left.type === "removed" && row.right.type === "added" ? 2 : 1), 0), [diff]);
+  const [page, setPage] = useState({ patch, limit: 400 });
+  const limit = page.patch === patch ? page.limit : 400;
+  const total = metadata.length + (split ? diff.length : lineCount);
+  const shown = total > 800 ? Math.min(limit, total) : total;
+  let remaining = shown - metadata.length;
   const pinLineNumbers = lineCount <= SOURCE_HIGHLIGHT_MAX_LINES;
   const highlight = prismReady && language !== "text" && pinLineNumbers && patch.length <= SOURCE_HIGHLIGHT_MAX_BYTES && new TextEncoder().encode(patch).byteLength <= SOURCE_HIGHLIGHT_MAX_BYTES;
   const oldLineNumberStyle: CSSProperties = pinLineNumbers
@@ -498,12 +503,14 @@ function DiffView({ patch, split, onSplitChange, wrapLines: preferWrap, language
         ...FILE_CODE_STYLE,
       }}
     >
-      {metadata.map((line, lineIndex) => (
+      {metadata.slice(0, shown).map((line, lineIndex) => (
         <div key={`${lineIndex}:${line}`} style={{ padding: "2px 12px", color: "var(--text-muted)", background: "var(--bg-panel)", borderBottom: "1px solid var(--border)" }}>
           {line}
         </div>
       ))}
-      {diff.flatMap((row, lineIndex) => {
+      {diff.slice(0, Math.max(0, remaining)).flatMap((row, lineIndex) => {
+          if (remaining <= 0) return [];
+          remaining -= 1;
           if (row.type === "hunk") {
             return (
               <div key={`hunk-${lineIndex}`} style={{ padding: "2px 12px", color: "var(--accent)", background: "var(--bg-panel)", borderBlock: "1px solid var(--border)" }}>
@@ -519,11 +526,21 @@ function DiffView({ patch, split, onSplitChange, wrapLines: preferWrap, language
             </div>
           );
           if (left.type === "context") return cell(right, left.lineNo, right.lineNo, `${lineIndex}`);
+          const paired = left.type === "removed" && right.type === "added";
+          const showAddition = right.type === "added" && (!paired || remaining > 0);
+          if (paired) remaining -= 1;
           return [
             ...(left.type === "removed" ? [cell(left, left.lineNo, null, `old-${lineIndex}`)] : []),
-            ...(right.type === "added" ? [cell(right, null, right.lineNo, `new-${lineIndex}`)] : []),
+            ...(showAddition ? [cell(right, null, right.lineNo, `new-${lineIndex}`)] : []),
           ];
       })}
+      {shown < total && (
+        <div style={{ fontFamily: "var(--font-ui)", padding: "4px 8px" }}>
+          <span>{t("diff.linesShown", { shown, total })}</span>{" "}
+          <button type="button" className="file-viewer-mode-button" onClick={() => setPage({ patch, limit: shown + 400 })}>{t("diff.showMore")}</button>
+          <button type="button" className="file-viewer-mode-button" onClick={() => setPage({ patch, limit: total })}>{t("diff.showAll")}</button>
+        </div>
+      )}
     </div>
   );
 }

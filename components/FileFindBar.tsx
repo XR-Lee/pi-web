@@ -25,10 +25,7 @@ function paintHighlights() {
   CSS.highlights.set("file-find-current", currentHighlight);
 }
 
-/** Case-insensitive matches of `query` in the visible text under `root`, as DOM ranges. */
-export function findTextRanges(root: HTMLElement, query: string, limit = MAX_MATCHES): Range[] {
-  const needle = query.toLocaleLowerCase();
-  if (!needle) return [];
+function indexText(root: HTMLElement) {
   const nodes: Text[] = [];
   const starts: number[] = [];
   let text = "";
@@ -53,7 +50,10 @@ export function findTextRanges(root: HTMLElement, query: string, limit = MAX_MAT
     starts.push(text.length);
     text += node.data;
   }
-  const haystack = text.toLocaleLowerCase();
+  return { nodes, starts, text, lower: text.toLocaleLowerCase() };
+}
+
+function matchingRanges({ nodes, starts, text, lower: haystack }: ReturnType<typeof indexText>, needle: string, limit: number): Range[] {
   const ranges: Range[] = [];
   let nodeIndex = 0;
   const locate = (offset: number) => {
@@ -72,6 +72,37 @@ export function findTextRanges(root: HTMLElement, query: string, limit = MAX_MAT
     ranges.push(range);
   }
   return ranges;
+}
+
+export function findTextRanges(root: HTMLElement, query: string, limit = MAX_MATCHES): Range[] {
+  return query ? matchingRanges(indexText(root), query.toLocaleLowerCase(), limit) : [];
+}
+
+function createFindCache() {
+  let root: HTMLElement | null = null;
+  let index: ReturnType<typeof indexText> | null = null;
+  let observer: MutationObserver | null = null;
+  const clear = () => {
+    observer?.disconnect();
+    observer = null;
+    root = null;
+    index = null;
+  };
+  return {
+    clear,
+    find(container: HTMLElement | null, query: string) {
+      if (root !== container) clear();
+      if (!container || !query) return [];
+      if (!observer) {
+        root = container;
+        observer = new MutationObserver(() => { index = null; });
+        observer.observe(container, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-hidden", "class"] });
+      }
+      if (observer.takeRecords().length) index = null;
+      index ??= indexText(container);
+      return matchingRanges(index, query.toLocaleLowerCase(), MAX_MATCHES);
+    },
+  };
 }
 
 export function scrollIntoScroller(scroller: HTMLElement, range: Range) {
@@ -100,6 +131,8 @@ interface Props {
 
 export function FileFindBar({ scrollerRef, contentKey, unsupportedMessage, partial, canGoToLine, onClose }: Props) {
   const { t } = useI18n();
+  const [cache] = useState(createFindCache);
+  useEffect(() => cache.clear, [cache, contentKey, scrollerRef]);
   const inputRef = useRef<HTMLInputElement>(null);
   const idRef = useRef(Symbol("file-find"));
   const [query, setQuery] = useState("");
@@ -126,8 +159,7 @@ export function FileFindBar({ scrollerRef, contentKey, unsupportedMessage, parti
       return;
     }
     const timer = setTimeout(() => {
-      const root = scrollerRef.current;
-      const next = root ? findTextRanges(root, query) : [];
+      const next = cache.find(scrollerRef.current, query);
       setSearched(query);
       setRanges(next);
       setIndex((current) => (current < next.length ? current : 0));
@@ -135,7 +167,7 @@ export function FileFindBar({ scrollerRef, contentKey, unsupportedMessage, parti
     return () => clearTimeout(timer);
     // lineMatch is derived from query.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, contentKey, scrollerRef, unsupportedMessage]);
+  }, [query, contentKey, scrollerRef, unsupportedMessage, cache]);
 
   const current = ranges[index] ?? null;
   useLayoutEffect(() => {
@@ -158,7 +190,7 @@ export function FileFindBar({ scrollerRef, contentKey, unsupportedMessage, parti
     let list = ranges;
     // A late re-render (deferred code highlighting) replaces text nodes and collapses old ranges.
     if (list.some((range) => range.collapsed) && scrollerRef.current) {
-      list = findTextRanges(scrollerRef.current, searched);
+      list = cache.find(scrollerRef.current, searched);
       setRanges(list);
     }
     if (list.length === 0) return;
