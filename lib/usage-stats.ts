@@ -4,7 +4,7 @@ import { join } from "path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { sessionPathKey } from "./session-path";
-import { MODEL_TIMING_TYPE, parseTimingCalls, type TimingCall } from "./model-timing";
+import { MIN_DECODE_MS, MODEL_TIMING_TYPE, parseTimingCalls, type TimingCall } from "./model-timing";
 import { dayKey } from "./usage-view";
 
 /** Token usage of one local day × hour × provider × model within one session file. */
@@ -135,7 +135,7 @@ export function summarizeSessionUsage(text: string): SessionUsage {
     row.cacheWrite += usage.cacheWrite ?? 0;
     row.recordedCost += usage.cost?.total ?? 0;
     if (typeof message.timestamp === "number") {
-      messagesByAt.set(message.timestamp, { row, output: Number.isFinite(usage.output) ? usage.output : undefined });
+      messagesByAt.set(message.timestamp, { row, output: typeof usage.output === "number" && Number.isFinite(usage.output) && usage.output > 0 ? usage.output : undefined });
     }
   }
   // A fork's copied calls match no counted message (those predate the header) and drop out.
@@ -145,7 +145,7 @@ export function summarizeSessionUsage(text: string): SessionUsage {
     const timing = message.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
     timing.calls += 1;
     timing.ttftMs += call.ttft;
-    if (message.output !== undefined) {
+    if (message.output !== undefined && call.gen >= MIN_DECODE_MS) {
       timing.genMs += call.gen;
       timing.genTokens += message.output;
     }

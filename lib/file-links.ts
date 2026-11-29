@@ -44,7 +44,12 @@ function stripLineSuffix(filePath: string): string {
 }
 
 export function lineRangeFromHref(href: string | undefined) {
-  const match = href && lineSuffix.exec(safeDecode(href.split(/[?#]/, 1)[0].trim()));
+  if (!href) return undefined;
+  let match = lineSuffix.exec(safeDecode(href.split(/[?#]/, 1)[0].trim()));
+  if (!match && href.includes("#")) {
+    const fragment = href.slice(href.indexOf("#") + 1);
+    match = /^L(\d+)(?:-L?(\d+))?$/i.exec(safeDecode(fragment.trim()));
+  }
   if (!match) return undefined;
   const start = Number(match[1]);
   const end = Number(match[2] ?? start);

@@ -52,6 +52,11 @@ test("pending edit diffs are replaced by results and absent for calls that never
   result.isError = false;
   result.details = { patch: "--- f\n+++ f\n@@ -1 +1 @@\n-old result\n+real result\n" };
   assert.match(render({ result }), /real result/);
+  assert.match(render({ result }), />1<\/span>/);
+  result.details.agy = { lineNumbersUnknown: true };
+  const hidden = render({ result });
+  assert.match(hidden, /real result/);
+  assert.doesNotMatch(hidden, />1<\/span>/);
   assert.doesNotMatch(render({ result }), /new preview/);
   assert.match(source, /toolsNotRun=\{toolsNotRun \|\| message.stopReason === "aborted" \|\| message.stopReason === "error"\}/);
 });
@@ -456,7 +461,7 @@ test("restores copy and time only on a completed final answer", () => {
   }
 });
 
-test("renders subagents as standard tool calls with only an extra session button", () => {
+test("renders subagents as standard tool calls with only an extra session button", async () => {
   const block = {
     type: "toolCall",
     toolCallId: "call-agent-1",
@@ -497,6 +502,12 @@ test("renders subagents as standard tool calls with only an extra session button
   assert.match(html, /aria-label="Open sub-agent session"/);
   assert.doesNotMatch(html, />completed</);
   assert.doesNotMatch(html, />Find parser</);
+
+  const mirrored = renderMessage({ role: "assistant", content: [{ ...block, toolName: "agy_tool" }] }, {
+    toolResults: new Map([[block.toolCallId, result]]),
+  });
+  const { ToolIcon } = await jiti.import("./ToolIcon.tsx");
+  assert.ok(mirrored.includes(renderToStaticMarkup(React.createElement(ToolIcon, { toolName: "Agent", size: 12 }))));
 
   const ordinaryHtml = renderMessage({
     role: "assistant",
