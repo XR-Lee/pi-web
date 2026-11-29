@@ -33,15 +33,12 @@ import type { ContextBreakdown } from "@/lib/context-breakdown";
 import { FileViewer, type FileReveal, type FileSelectionAttachment } from "./FileViewer";
 import { TabBar, type Tab } from "./TabBar";
 import { FILE_TABS_KEY, fileTabChanges, getAdjacentTabId, mergeFileViewerStates, movePanelTab, openFileTab, orderPanelTabs, PANEL_TAB_ORDER_KEY, pinFileTab, replacePanelTabId, restoreFileTabs, restorePanelTabOrder, serializeFileTabs, saveFileViewerState } from "./file-tab-state";
-import { SettingsPanel } from "./SettingsPanel";
-import { RoutinesView } from "./RoutinesView";
 import { ProjectTrustDialog } from "./ProjectTrustDialog";
 import { BranchNavigator, BranchTreeList, hasSessionBranches } from "./BranchNavigator";
 import { SessionMenu } from "./SessionMenu";
 import { AgentsTopBarButton } from "./TopBarContext";
 import { hasBlockedSession } from "@/lib/session-status";
 import { ChangesView, FilesView, PanelAddMenu, type ChangesScope, type PanelView, type PanelWorktreeInfo } from "./PanelViews";
-import { NotesView } from "./NotesView";
 import type { FileExplorerHandle } from "./FileExplorer";
 import { InfoDialog } from "./InfoDialog";
 import { MobileOutlineList, type MobileOutlineView } from "./MobileChatNav";
@@ -49,6 +46,26 @@ import { SystemPromptPanel } from "./SystemPromptPanel";
 import { ToolDefinitionsDialog } from "./ToolDefinitionsPanel";
 import { AgentSessionPanel } from "./AgentSessionPanel";
 import { ContextMeter } from "./ContextMeter";
+const loadSettingsPanel = () => import("./SettingsPanel").then((m) => m.SettingsPanel);
+const loadRoutinesView = () => import("./RoutinesView").then((m) => m.RoutinesView);
+const loadNotesView = () => import("./NotesView").then((m) => m.NotesView);
+const SettingsPanel = dynamic(loadSettingsPanel, { ssr: false });
+const RoutinesView = dynamic(loadRoutinesView, { ssr: false });
+const NotesView = dynamic(loadNotesView, { ssr: false });
+
+function prefetchSettings(cwd: string | null) {
+  void loadSettingsPanel().catch(() => {});
+  prefetchSettingsData(cwd);
+}
+
+function prefetchSidebarRoutines(event: React.SyntheticEvent) {
+  if (event.target instanceof Element && event.target.closest("button.sidebar-nav-item[aria-pressed]")) {
+    void loadRoutinesView().catch(() => {});
+  }
+}
+
+const prefetchNotes = () => { void loadNotesView().catch(() => {}); };
+
 // xterm (~80 KB gzip) loads only once a terminal tab exists; the placeholder is
 // the panel's own dark surface, so opening one does not flash the light theme.
 const TerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), {
@@ -123,7 +140,7 @@ import { indexSessionFamilies, summarizeSubagents, unnamedSideChatNumbers } from
 import { panelChangesScope, panelDockFor, panelDockToggleWidth, panelViewCwd, panelWorktreeFetchCwd, panelWorktreeInfo } from "@/lib/panel-dock";
 import { isAutoSessionTitleEnabled } from "@/lib/auto-session-title-preference";
 import { getLastSettingsSection, type SettingsSection } from "@/lib/settings-navigation";
-import { prefetchSettings } from "@/lib/settings-cache";
+import { prefetchSettings as prefetchSettingsData } from "@/lib/settings-cache";
 import { formatTokensK } from "@/lib/token-display";
 import { iconStroke } from "./iconStroke";
 import { isModalDialogOpen } from "./ModalDialog";
@@ -359,6 +376,13 @@ export function AppShell() {
 
   // Chat Tabs & Split View State
   const [chatTabs, setChatTabs] = useState<ChatTabItem[]>([]);
+  const mountedTabKeys = useRef(new Set<string>());
+  const trackMountedTab = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    const key = element.dataset.mountKey!;
+    mountedTabKeys.current.add(key);
+    return () => { mountedTabKeys.current.delete(key); };
+  }, []);
   const [draftTabsRestored, setDraftTabsRestored] = useState(false);
   const [chatWorkspaceRestored, setChatWorkspaceRestored] = useState(false);
   const [draftTabsPersistenceFailed, setDraftTabsPersistenceFailed] = useState(false);
@@ -399,7 +423,8 @@ export function AppShell() {
   const canSplitChatRef = useRef(false);
   const [chatSplitRatio, setChatSplitRatio] = useState<number>(0.5);
   const chatPanesContainerRef = useRef<HTMLDivElement>(null);
-  const isResizingSplitRef = useRef(false);
+  const splitHeaderRef = useRef<HTMLDivElement>(null);
+  const splitDragRef = useRef<{ pointerId: number; ratio: number } | null>(null);
   // Width lives in a ref: a per-pixel state update re-rendered the whole app on every panel-resize frame.
   const chatPanesWidthRef = useRef(CHAT_SPLIT_MIN_WIDTH);
   const splitHandleRef = useRef<HTMLDivElement>(null);
@@ -1895,28 +1920,36 @@ export function AppShell() {
     }
   }, [confirm, handleSessionDeleted, handleSwitchFamilySession, translate]);
 
-  const updateChatSplitRatio = useCallback((clientX: number) => {
+  const updateChatSplitRatio = useCallback(({ clientX, pointerId }: React.PointerEvent<HTMLDivElement>) => {
     const container = chatPanesContainerRef.current;
     if (!container) return;
     const rect = container.getBoundingClientRect();
     if (rect.width <= 0) return;
     const bounds = getChatSplitRatioBounds(rect.width);
-    setChatSplitRatio(Math.max(bounds.min, Math.min(bounds.max, (clientX - rect.left) / rect.width)));
+    const ratio = Math.max(bounds.min, Math.min(bounds.max, (clientX - rect.left) / rect.width));
+    splitDragRef.current = { pointerId, ratio };
+    const width = `${ratio * 100}%`;
+    container.style.gridTemplateColumns = `${width} 0 minmax(0, 1fr)`;
+    if (splitHeaderRef.current) splitHeaderRef.current.style.width = width;
+    splitHandleRef.current?.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
   }, []);
 
   const handleSplitResizeStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0) return;
     e.preventDefault();
-    isResizingSplitRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
-    updateChatSplitRatio(e.clientX);
+    updateChatSplitRatio(e);
   }, [updateChatSplitRatio]);
 
   const handleSplitResizeMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (isResizingSplitRef.current) updateChatSplitRatio(e.clientX);
+    if (splitDragRef.current?.pointerId === e.pointerId) updateChatSplitRatio(e);
   }, [updateChatSplitRatio]);
 
-  const handleSplitResizeEnd = useCallback(() => {
-    isResizingSplitRef.current = false;
+  const handleSplitResizeEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = splitDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    splitDragRef.current = null;
+    setChatSplitRatio(drag.ratio);
   }, []);
 
   const handleSplitResizeKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -2972,6 +3005,9 @@ export function AppShell() {
   const panelDockTarget = panelDockFor(activeFileTab, panelCwd, isMobile);
   const panelDockOn = panelDockTarget && panelDockOpen ? panelDockTarget : null;
   const panelDock: PanelView | null = panelDockOn?.view ?? null;
+  // Restoring Notes in a closed panel must not load it, but folding an open editor keeps its state.
+  const [notesOpened, setNotesOpened] = useState(false);
+  if (!notesOpened && rightPanelOpen && showPanelView && panelView === "notes") setNotesOpened(true);
   const changesViewCwd = panelViewCwd("changes", panelDockOn, panelCwd);
   const filesViewCwd = panelViewCwd("files", panelDockOn, panelCwd);
   const filesViewShown = (showPanelView && panelView === "files") || panelDock === "files";
@@ -3489,6 +3525,8 @@ export function AppShell() {
       <div
         ref={sidebarResizer.panelRef}
         id="session-sidebar"
+        onPointerOver={prefetchSidebarRoutines}
+        onFocus={prefetchSidebarRoutines}
         role="navigation"
         aria-label="Pi Web"
         aria-hidden={isMobile && !sidebarOpen ? true : undefined}
@@ -3583,6 +3621,7 @@ export function AppShell() {
               {/* Split: one header row carries both groups' strips, cut at the split line.
                   Each group keeps its tool icons; the unfocused copy is inert. Spend lives in the composer. */}
               <div
+                ref={splitHeaderRef}
                 data-header-segment="primary"
                 style={{ display: "flex", alignItems: "stretch", width: `${chatSplitRatio * 100}%`, flexShrink: 0, minWidth: 0, height: "100%" }}
               >
@@ -4104,9 +4143,12 @@ export function AppShell() {
                   const isCurrent = tab.id === (pane === "secondary" ? splitChatTabId : activeChatTabId);
                   const isFocused = pane === "secondary" ? activeChatPane === "secondary" : primaryPaneHasFocus;
                   const mountKey = chatTabMountKey(tab);
+                  if (!isCurrent && !mountedTabKeys.current.has(mountKey)) return null;
                   return (
                     <div
                       key={mountKey}
+                      data-mount-key={mountKey}
+                      ref={trackMountedTab}
                       data-chat-pane={pane}
                       onPointerDownCapture={() => { if (isCurrent && isSplitActive) handleFocusPane(pane); }}
                       style={{
@@ -4174,6 +4216,7 @@ export function AppShell() {
                     onPointerMove={handleSplitResizeMove}
                     onPointerUp={handleSplitResizeEnd}
                     onPointerCancel={handleSplitResizeEnd}
+                    onLostPointerCapture={handleSplitResizeEnd}
                     onKeyDown={handleSplitResizeKeyDown}
                     onDoubleClick={() => setChatSplitRatio(0.5)}
                   />
@@ -4283,6 +4326,8 @@ export function AppShell() {
                 aria-selected={showPanelView && panelView === view}
                 tabIndex={panelView === view ? 0 : -1}
                 className="panel-view-tab"
+                onPointerEnter={view === "notes" ? prefetchNotes : undefined}
+                onFocus={view === "notes" ? prefetchNotes : undefined}
                 onClick={() => selectPanelView(view)}
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -4456,7 +4501,7 @@ export function AppShell() {
             </button>
           )}
           {/* Notes are global: no cwd needed (docs/notes.md). */}
-          {showPanelView && panelView === "notes" && (
+          {notesOpened && showPanelView && panelView === "notes" && (
             <div className="panel-view-host" style={{ position: "absolute", inset: 0 }}>
               <div className="panel-view-host-body">
                 <NotesView onInsert={handleInsertNote} />

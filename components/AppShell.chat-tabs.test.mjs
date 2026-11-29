@@ -114,6 +114,48 @@ test("supports split view with resizer and secondary pane", () => {
   assert.match(source, /renderDesktopHeaderActions\(\{[\s\S]*?inert: activeChatPane !== "secondary",[\s\S]*?session: secondaryTab\?\.kind === "session" \? secondaryTab\.session : null,[\s\S]*?\}\)/);
 });
 
+test("a split drag previews both surfaces and commits only once, for its own pointer", () => {
+  const commits = [];
+  const aria = {};
+  const grid = { style: {}, getBoundingClientRect: () => ({ left: 100, width: 1000 }) };
+  const header = { style: {} };
+  const scope = {
+    chatPanesContainerRef: { current: grid }, splitHeaderRef: { current: header },
+    splitHandleRef: { current: { setAttribute: (key, value) => { aria[key] = value; } } },
+    splitDragRef: { current: null }, getChatSplitRatioBounds: () => ({ min: 0.3, max: 0.7 }),
+    setChatSplitRatio: (ratio) => commits.push(ratio),
+  };
+  scope.updateChatSplitRatio = shellCallback("updateChatSplitRatio", scope);
+  const start = shellCallback("handleSplitResizeStart", scope);
+  const move = shellCallback("handleSplitResizeMove", scope);
+  const end = shellCallback("handleSplitResizeEnd", scope);
+  start({ pointerId: 1, clientX: 500, button: 0, isPrimary: true, preventDefault() {}, currentTarget: { setPointerCapture() {} } });
+  move({ pointerId: 1, clientX: 1100 });
+  move({ pointerId: 2, clientX: 200 });
+  end({ pointerId: 2 });
+  assert.deepEqual(commits, []);
+  assert.equal(grid.style.gridTemplateColumns, "70% 0 minmax(0, 1fr)");
+  assert.equal(header.style.width, "70%");
+  assert.equal(aria["aria-valuenow"], "70");
+  end({ pointerId: 1 });
+  end({ pointerId: 1 }); // lost capture follows pointerup/cancel
+  assert.deepEqual(commits, [0.7]);
+  assert.match(source, /onLostPointerCapture={handleSplitResizeEnd}/);
+});
+
+test("only visited pane keys survive in the mounted set until their window closes", () => {
+  const mountedTabKeys = { current: new Set() };
+  const mount = shellCallback("trackMountedTab", { mountedTabKeys });
+  const closeA = mount({ dataset: { mountKey: "a" } });
+  const closeB = mount({ dataset: { mountKey: "b" } });
+  assert.deepEqual([...mountedTabKeys.current], ["a", "b"]);
+  closeB();
+  assert.deepEqual([...mountedTabKeys.current], ["a"]);
+  closeA();
+  assert.equal(mountedTabKeys.current.size, 0);
+  assert.ok(source.includes("if (!isCurrent && !mountedTabKeys.current.has(mountKey)) return null;"));
+});
+
 test("branch data callback stays stable across AppShell renders", () => {
   // useAgentSession reports `data?.tree ?? []` from an effect keyed on this callback: an inline
   // closure re-ran it on every AppShell render and looped while history loaded (1.4.0).
