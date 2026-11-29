@@ -1,5 +1,30 @@
 import { emptyModelTiming, foldModelTiming, type ModelTiming } from "./model-timing";
-import type { AgentMessage, AgentUsage, SessionEntry } from "./types";
+import type { AgentMessage, AgentUsage, SessionEntry, TokenCounts } from "./types";
+
+/** Billed token counts of one usage record, preferring unscaled turn totals when present. */
+export function billedTokens(usage?: {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  billed?: Partial<TokenCounts>;
+}): TokenCounts {
+  const src = usage?.billed;
+  if (src && typeof src === "object") {
+    return {
+      input: src.input ?? 0,
+      output: src.output ?? 0,
+      cacheRead: src.cacheRead ?? 0,
+      cacheWrite: src.cacheWrite ?? 0,
+    };
+  }
+  return {
+    input: usage?.input ?? 0,
+    output: usage?.output ?? 0,
+    cacheRead: usage?.cacheRead ?? 0,
+    cacheWrite: usage?.cacheWrite ?? 0,
+  };
+}
 
 export interface SessionFileStats {
   userMessages: number;
@@ -37,10 +62,11 @@ function emptyStats(): SessionFileStats {
 
 function addUsage(stats: SessionFileStats, usage?: AgentUsage): void {
   if (!usage) return;
-  stats.tokens.input += usage.input ?? 0;
-  stats.tokens.output += usage.output ?? 0;
-  stats.tokens.cacheRead += usage.cacheRead ?? 0;
-  stats.tokens.cacheWrite += usage.cacheWrite ?? 0;
+  const tokens = billedTokens(usage);
+  stats.tokens.input += tokens.input;
+  stats.tokens.output += tokens.output;
+  stats.tokens.cacheRead += tokens.cacheRead;
+  stats.tokens.cacheWrite += tokens.cacheWrite;
   stats.cost += usage.cost?.total ?? 0;
   stats.costs.input += usage.cost?.input ?? 0;
   stats.costs.output += usage.cost?.output ?? 0;

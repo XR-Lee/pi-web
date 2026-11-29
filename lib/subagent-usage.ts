@@ -1,5 +1,6 @@
 import { stat, readFile } from "fs/promises";
 import { listAllSessions } from "./session-reader";
+import { billedTokens } from "./session-stats";
 import type { SessionEntry } from "./types";
 
 export interface SubagentUsage {
@@ -43,7 +44,8 @@ async function fileUsage(path: string): Promise<CachedFileUsage> {
       usage = entry.usage;
     }
     if (!usage) continue;
-    tokens += (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+    const t = billedTokens(usage);
+    tokens += t.input + t.output + t.cacheRead + t.cacheWrite;
     cost += usage.cost?.total ?? 0;
   }
   const usage = { size, mtimeMs, tokens, cost };

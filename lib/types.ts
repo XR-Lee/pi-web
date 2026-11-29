@@ -73,11 +73,18 @@ export interface UserMessage {
   routineRun?: RoutineRunTag;
 }
 
-export interface AgentUsage {
+export interface TokenCounts {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
+}
+
+export interface AgentUsage extends TokenCounts {
+  /** Unscaled turn-billed tokens recorded when top-level prompt classes represent context size (e.g. antigravity). */
+  billed?: TokenCounts;
+  /** Set when a closing message merges usage from a superseded prompt (e.g. mid-turn steer); excluded from TPS. */
+  carried?: boolean;
   cost: {
     input: number;
     output: number;
