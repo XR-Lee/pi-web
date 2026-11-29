@@ -341,6 +341,9 @@ export function AppShell() {
   const activeNewSessionDraftKeyRef = useRef<string | null>(null);
   /** The panel's open state when the new-session page folded it; null off that page. */
   const panelBeforeNewPageRef = useRef<boolean | null>(null);
+  const newPageDraftKeyRef = useRef<string | null>(null);
+  // Drafts left with the file panel open: going back to one keeps the panel instead of folding it.
+  const panelOpenDraftKeysRef = useRef(new Set<string>());
   const [initialCwdStatus, setInitialCwdStatus] = useState<"idle" | "validating" | "ready" | "error">(
     () => initialNavigation.requestedCwd ? "validating" : "idle",
   );
@@ -2869,11 +2872,18 @@ export function AppShell() {
 
   // The new-session page shows no file panel: entering it folds an open panel, leaving it for another
   // session opens the panel again; sending its first prompt does not. Opening it on the page still
-  // works, and then leaving keeps it (docs/ui.md, New-session page).
+  // works, and then leaving keeps it; returning to that draft keeps it open too (docs/ui.md, New-session page).
   const onNewSessionPage = mainView === "chat" && selectedSession === null && effectiveNewSessionCwd !== null && !isSplitActive;
+  const newPageDraftKey = onNewSessionPage ? focusedDraftKey ?? "" : null;
   useEffect(() => {
-    if (onNewSessionPage) {
-      if (panelBeforeNewPageRef.current !== null) return;
+    const leftDraftKey = newPageDraftKeyRef.current;
+    newPageDraftKeyRef.current = newPageDraftKey;
+    if (leftDraftKey !== null) {
+      if (filePersistenceRef.current.open) panelOpenDraftKeysRef.current.add(leftDraftKey);
+      else panelOpenDraftKeysRef.current.delete(leftDraftKey);
+    }
+    if (newPageDraftKey !== null) {
+      if (panelBeforeNewPageRef.current !== null || panelOpenDraftKeysRef.current.has(newPageDraftKey)) return;
       panelBeforeNewPageRef.current = false;
       // Read through the updater: a same-commit restore from sessionStorage must count as open.
       setRightPanelOpen((open) => {
@@ -2884,7 +2894,7 @@ export function AppShell() {
       if (panelBeforeNewPageRef.current) setRightPanelOpen(true);
       panelBeforeNewPageRef.current = null;
     }
-  }, [onNewSessionPage]);
+  }, [newPageDraftKey]);
 
   useEffect(() => {
     setProjectTrust(null);

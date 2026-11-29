@@ -287,11 +287,17 @@ test("the new-session page folds an open file panel and opens it again on leavin
   const text = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
   const parsed = ts.createSourceFile("AppShell.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const effect = find(parsed, (node) => ts.isCallExpression(node) && node.expression.getText(parsed) === "useEffect"
-    && node.arguments[1]?.getText(parsed) === "[onNewSessionPage]");
+    && node.arguments[1]?.getText(parsed) === "[newPageDraftKey]");
   assert.match(text, /const onNewSessionPage = mainView === "chat" && selectedSession === null && effectiveNewSessionCwd !== null && !isSplitActive;/);
   let open = true;
-  const scope = { panelBeforeNewPageRef: { current: null }, setRightPanelOpen: (value) => { open = typeof value === "function" ? value(open) : value; } };
-  const run = (onNewSessionPage) => evaluate(effect.arguments[0].getText(parsed), { ...scope, onNewSessionPage })();
+  const scope = {
+    panelBeforeNewPageRef: { current: null },
+    newPageDraftKeyRef: { current: null },
+    panelOpenDraftKeysRef: { current: new Set() },
+    filePersistenceRef: { get current() { return { open }; } },
+    setRightPanelOpen: (value) => { open = typeof value === "function" ? value(open) : value; },
+  };
+  const run = (onPage, draftKey = "a") => evaluate(effect.arguments[0].getText(parsed), { ...scope, newPageDraftKey: onPage ? draftKey : null })();
   run(true);
   assert.equal(open, false, "entering folds the panel");
   run(true);
@@ -306,6 +312,19 @@ test("the new-session page folds an open file panel and opens it again on leavin
   run(true);
   run(false);
   assert.equal(open, false, "a closed panel stays closed");
+  run(true);
+  open = true; // opened on the page, then switch to another tab and back
+  run(false);
+  run(true);
+  assert.equal(open, true, "returning to a draft left with the panel open keeps it");
+  run(false);
+  run(true, "b");
+  assert.equal(open, false, "another draft still starts folded");
+  run(false);
+  assert.equal(open, true, "leaving it restores the panel");
+  open = false;
+  run(true);
+  run(false);
   // Sending the first prompt turns the page into its session: the panel stays folded.
   open = true;
   run(true);
