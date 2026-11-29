@@ -34,6 +34,7 @@ const { GET: getSessionState } = await jiti.import("./[id]/state/route.ts");
 const { GET: getAgentState } = await jiti.import("../agent/[id]/route.ts");
 const {
   cacheSessionPath,
+  openSessionForRead,
   invalidateSessionPathCache,
   invalidateSessionListCache,
 } = await jiti.import("../../../lib/session-reader.ts");
@@ -87,6 +88,20 @@ test("list versions expose idle session creation, rename and deletion to other w
   assert.ok(deleted.sessionListVersion > updated.sessionListVersion);
   assert.deepEqual(deleted.sessions, []);
   assert.equal((await (await getRunningSessions(new Request("http://localhost/api/agent/running"))).json()).sessionListVersion, deleted.sessionListVersion);
+});
+
+test("forced cold detail reuses an unchanged parse and sees external appends", async () => {
+  const manager = SessionManager.create(suiteAgentDir, suiteSessionsDir);
+  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "first" }], timestamp: Date.now() });
+  const id = manager.getSessionId();
+  const path = manager.getSessionFile();
+  cacheSessionPath(id, path);
+  const get = () => getSessionDetail(new Request(`http://localhost/api/sessions/${id}?force=1`), { params: Promise.resolve({ id }) });
+  const parsed = openSessionForRead(path);
+  assert.equal((await get()).status, 200);
+  assert.equal(openSessionForRead(path), parsed);
+  manager.appendMessage({ role: "user", content: "external", timestamp: Date.now() });
+  assert.equal((await (await get()).json()).context.messages.at(-1).content, "external");
 });
 
 test("large session reads leave compression to Next even when the client accepts gzip", async (t) => {

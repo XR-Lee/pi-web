@@ -636,11 +636,34 @@ test("reconnects active shell output to its streaming tool call", () => {
   assert.match(updateSource, /toolPresentation\(name\)\.as === "bash" \|\| name === "powershell" \|\| name === "Agent"/);
   assert.match(updateSource, /setActiveToolResults/);
   assert.match(endSource, /setActiveToolResults[\s\S]*next\.delete\(id\)/);
-  assert.match(chatWindowSource, /const map = new Map\(activeToolResults\)/);
+  assert.match(chatWindowSource, /if \(!activeToolResults\.size\) return persistedToolResultsMap/);
   assert.equal(
-    [...chatWindowSource.matchAll(/key="streaming-process-view"[\s\S]*?toolResults=\{toolResultsMap\}/g)].length,
+    [...chatWindowSource.matchAll(/key="streaming-process-view"[\s\S]*?toolResults=\{liveToolResultsMap\}/g)].length,
     2,
   );
+});
+
+test("one paint publishes the latest partial per tool without resurrecting ended calls", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const cases = source.slice(source.indexOf('case "tool_execution_update"'), source.indexOf('case "queue_update"'));
+  let active = new Map();
+  const frames = [];
+  const scope = { pendingToolProgressRef: { current: new Map() }, toolProgressFrameRef: { current: null },
+    toolPresentation: () => ({ as: "bash" }), requestAnimationFrame: (paint) => frames.push(paint),
+    setActiveToolResults: (update) => { active = update(active); }, setAgentPhase() {}, setToolClocks() {}, onToolEnd() {},
+  };
+  const send = new Function(...Object.keys(scope), 'return ' + stripTypeScriptTypes(
+    '(event) => { switch (event.type) {' + cases + '} };', { mode: 'transform' },
+  ));
+  const dispatch = send(...Object.values(scope));
+  for (const [toolCallId, text] of [["a", "old"], ["b", "ended"], ["a", "latest"], ["c", "other"]]) {
+    dispatch({ type: "tool_execution_update", toolName: "bash", toolCallId, partialResult: { content: [text] } });
+  }
+  dispatch({ type: "tool_execution_end", toolName: "bash", toolCallId: "b" });
+  assert.equal(frames.length, 1);
+  assert.equal(active.size, 0);
+  frames[0]();
+  assert.deepEqual([...active].map(([id, result]) => [id, result.content]), [["a", ["latest"]], ["c", ["other"]]]);
 });
 
 test("plays the enabled sound once for each extension dialog", () => {

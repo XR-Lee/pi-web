@@ -471,7 +471,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
   const manualReadIdsRef = useRef(new Map<string, number>());
   const visibleReadIdsRef = useRef<string[]>([]);
   visibleReadIdsRef.current = [...new Set((visibleSessionIds ?? [selectedSessionId]).filter((id): id is string => Boolean(id)))];
-  const readSnapshotRef = useRef<{ serverNow: number; receivedAt: number; readAtVersion?: string; readAt: Record<string, number>; completedAt: Record<string, number>; pendingIds: Set<string> }>({ serverNow: 0, receivedAt: 0, readAt: {}, completedAt: {}, pendingIds: new Set() });
+  const readSnapshotRef = useRef<{ serverNow: number; receivedAt: number; readAtVersion?: string; completedAtVersion?: number; readAt: Record<string, number>; completedAt: Record<string, number>; pendingIds: Set<string> }>({ serverNow: 0, receivedAt: 0, readAt: {}, completedAt: {}, pendingIds: new Set() });
   const previousRunningSessionIdsRef = useRef<Set<string>>(new Set());
   // Client time each running set arrived, for cross-page chime claims (lib/done-chime.ts).
   const runningObservedAtRef = useRef(0);
@@ -848,18 +848,22 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
           ? [...new Set([...visibleReadIdsRef.current, ...manualReadIdsRef.current.keys()])].filter((id) => !observed.pendingIds.has(id)).slice(0, 10) : [];
         // Retrying a manual read must never acknowledge replies newer than the click.
         const observedAt = Math.min(observed.serverNow, ...readSessionIds.map((id) => manualReadIdsRef.current.get(id) ?? observed.serverNow));
-        const pollUrl = !readSessionIds.length && observed.readAtVersion
-          ? `/api/agent/running?${new URLSearchParams({ readAtVersion: observed.readAtVersion })}` : "/api/agent/running";
+        const versions: Record<string, string> = {};
+        if (observed.readAtVersion) versions.readAtVersion = observed.readAtVersion;
+        if (observed.completedAtVersion !== undefined) versions.completedAtVersion = String(observed.completedAtVersion);
+        const pollUrl = !readSessionIds.length && Object.keys(versions).length
+          ? `/api/agent/running?${new URLSearchParams(versions)}` : "/api/agent/running";
         const res = await fetch(pollUrl, {
           cache: "no-store",
           signal: current.signal,
-          ...(readSessionIds.length ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ readSessionIds, observedAt, readAtVersion: observed.readAtVersion }) } : {}),
+          ...(readSessionIds.length ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ readSessionIds, observedAt, readAtVersion: observed.readAtVersion, completedAtVersion: observed.completedAtVersion }) } : {}),
         });
         if (!res.ok) return;
         const data = await res.json() as {
           serverNow: number;
           readAtVersion?: string;
           readAt?: Record<string, number>;
+          completedAtVersion?: number;
           completedAt?: Record<string, number>;
           sessionListVersion: number;
           runningSessionIds?: string[];
@@ -876,7 +880,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
           const manualAt = manualReadIdsRef.current.get(id);
           if (manualAt !== undefined && (readAt[id] ?? -1) >= manualAt) manualReadIdsRef.current.delete(id);
         }
-        readSnapshotRef.current = { serverNow: data.serverNow, receivedAt: performance.now(), readAtVersion: data.readAtVersion, readAt, completedAt: data.completedAt ?? {}, pendingIds: new Set([...(data.runningSessionIds ?? []), ...(data.subagentsActiveSessionIds ?? [])]) };
+        readSnapshotRef.current = { serverNow: data.serverNow, receivedAt: performance.now(), readAtVersion: data.readAtVersion, readAt, completedAtVersion: data.completedAtVersion, completedAt: data.completedAt ?? observed.completedAt, pendingIds: new Set([...(data.runningSessionIds ?? []), ...(data.subagentsActiveSessionIds ?? [])]) };
         setUnreadMarks((marks) => withoutReadMarks(marks, readAt));
         if (data.readAt) {
           // Manual reads still being written stay read here (the server may take a throttled retry).
@@ -1506,6 +1510,17 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
     }
   }, [loadSessions, onSessionDeleted, t]);
 
+  const familiesByProject = useMemo(() => {
+    const groups = new Map<string, SessionFamily[]>();
+    for (const family of allFamilies) {
+      const key = workspaceKeyOf(family.root);
+      const group = groups.get(key);
+      if (group) group.push(family);
+      else groups.set(key, [family]);
+    }
+    return groups;
+  }, [allFamilies]);
+
   const workspaceRows = useMemo<WorkspaceRow[]>(() => {
     const rows: WorkspaceRow[] = [];
     const expanded = expandedWorkspaceKeys ?? defaultExpandedWorkspaceKeys;
@@ -1513,7 +1528,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
       ? workspaceProjects.filter((project) => project.key === (selectedProject ?? workspaceProjects[0])?.key)
       : workspaceProjects;
     for (const project of listedProjects) {
-      const projectFamilies = allFamilies.filter((family) => workspaceKeyOf(family.root) === project.key);
+      const projectFamilies = familiesByProject.get(project.key) ?? [];
       // Pinned sessions live in their own section above the projects.
       const selecting = selectionProjectKey === project.key;
       const families = selecting ? selectionFamilies(projectFamilies, project.key, archiveView, archivedSessionIds, runningSessionIds) : projectFamilies.filter((family) => archiveView
@@ -1544,7 +1559,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
       }
     }
     return rows;
-  }, [selectionProjectKey, allFamilies, archiveView, archivedOnlyProjectKeys, archivedSessionIds, expandedArchiveProjectKeys, defaultExpandedWorkspaceKeys, draggedProjectKey, expandedWorkspaceKeys, pinnedSessionIds, runningSessionIds, activeSessionIds, unreadSessionIds, erroredSessionIds, selectedProject, selectedSessionId, singleProject, workspaceProjects, workspaceSessionLimits]);
+  }, [selectionProjectKey, familiesByProject, archiveView, archivedOnlyProjectKeys, archivedSessionIds, expandedArchiveProjectKeys, defaultExpandedWorkspaceKeys, draggedProjectKey, expandedWorkspaceKeys, pinnedSessionIds, runningSessionIds, activeSessionIds, unreadSessionIds, erroredSessionIds, selectedProject, selectedSessionId, singleProject, workspaceProjects, workspaceSessionLimits]);
 
   useLayoutEffect(() => {
     if (!selectionProjectKey || !listScrollRef.current) return;

@@ -19,11 +19,12 @@ function find(node, predicate) {
 // Execute the complete production grouping + mounted-window JSX, not a copied filter.
 const renderBody = find(file, (node) => ts.isArrowFunction(node) && ts.isBlock(node.body)
   && node.body.statements.some((statement) => ts.isVariableStatement(statement)
-    && statement.declarationList.declarations.some((declaration) => declaration.name.getText(file) === "rendered")));
+    && statement.declarationList.declarations.some((declaration) => declaration.name.getText(file) === "renderGroup")));
 assert.ok(renderBody);
 const helpers = ["hasFinalAssistantAnswer", "findFinalAssistantIndex", "elapsedProcessSeconds", "isLiveProcessActivity", "lastStreamingBlock", "latchedLiveProcessSummary", "liveProcessSummary", "formatTurnActivity"]
   .map((name) => find(file, (node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join("\n");
-const code = ts.transpileModule(`${helpers}\nreturn (${renderBody.getText(file)})();`, {
+const groupPlan = file.text.slice(file.text.indexOf("  const locateEntryId ="), file.text.indexOf("  const wasFocusedPaneRef"));
+const code = ts.transpileModule(`${helpers}\n${groupPlan}\nreturn (${renderBody.getText(file)})();`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
 }).outputText;
 
@@ -31,7 +32,7 @@ function render(messages, locate = null, overrides = {}) {
   const entryIds = messages.map((_, index) => `entry-${index}`);
   const mountedRangeRef = { current: null };
   const scope = {
-    React, ...display, ...lazy, ...outline, ...modelTiming, messages, entryIds, messageKeys: entryIds, mountedRangeRef,
+    React, useMemo: (build) => build(), searchBlock: null, ...display, ...lazy, ...outline, ...modelTiming, messages, entryIds, messageKeys: entryIds, mountedRangeRef,
     // Leaf presentation is intentionally simple; grouping and slicing are real.
     groupBoundaries: display.getMessageGroupBoundaries(messages, { openTail: Boolean(overrides.agentRunning || overrides.streamState?.isStreaming) }),
     MessageView: ({ message, turnDurationSeconds }) => React.createElement("p", { "data-duration": turnDurationSeconds }, message.role === "bashExecution" ? `SHELL:${message.command}` : typeof message.content === "string" ? message.content : (message.content ?? []).map((block) => block.text ?? (block.toolName === "ask_user" ? block.input?.question : "") ?? "").join("")),
@@ -44,7 +45,7 @@ function render(messages, locate = null, overrides = {}) {
     streamState: { isStreaming: false }, streamingParts: {}, streamingAssistant: null,
     completedAssistantParts: messages.map((message) => message.role === "assistant" ? display.partitionAssistantMessage(message) : null),
     writtenFilesByAssistantIndex: new Map(), routinesByAssistantIndex: new Map(), turnActivityByAssistantIndex: new Map(),
-    toolResultsMap: new Map(), toolClocks: new Map(), agentPhase: null,
+    activeToolResults: new Map(), liveToolResultsMap: new Map(), persistedToolResultsMap: new Map(), toolClocks: new Map(), agentPhase: null,
     questionState: { answers: new Map(), activeQuestionId: null, cardAnswerIndexes: new Set() }, handleChatSend() {},
     liveProcessSummaryRef: { current: null }, isCompacting: false, isMobile: false,
     pendingOutlineJump: locate ? { entryId: locate, signal: { aborted: false } } : null,
@@ -63,6 +64,24 @@ function render(messages, locate = null, overrides = {}) {
 const hidden = () => ({ role: "custom", customType: "internal", display: false, content: "HIDDEN" });
 const user = { role: "user", content: "QUESTION" };
 const answer = { role: "assistant", content: [{ type: "text", text: "ANSWER" }], stopReason: "stop" };
+
+test("creates JSX only for mounted slots, and routes partial output to the persisted active call", () => {
+  const activeToolResults = new Map([["running", { content: "partial" }]]);
+  const persistedToolResultsMap = new Map();
+  const created = [];
+  const messages = [...Array.from({ length: 60 }, () => [user, answer]).flat(), user,
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", toolCallId: "running", toolName: "bash", input: {} }] }];
+  const { range } = render(messages, null, { sessionBusy: true, activeToolResults, liveToolResultsMap: activeToolResults, persistedToolResultsMap,
+    React: { ...React, createElement(type, props, ...children) {
+      if (props?.message) created.push(props);
+      return React.createElement(type, props, ...children);
+    } },
+  });
+  assert.equal(range.totalCount, messages.length);
+  assert.equal(created.length, lazy.MOUNTED_GROUP_LIMIT);
+  assert.ok(created.slice(0, -1).every((props) => props.toolResults === persistedToolResultsMap));
+  assert.equal(created.at(-1).toolResults, activeToolResults);
+});
 
 test("finishing an outline jump during a running turn preserves the mounted window", () => {
   const messages = [

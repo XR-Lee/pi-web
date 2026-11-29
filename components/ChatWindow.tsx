@@ -712,6 +712,20 @@ function liveProcessSummary(
   return null;
 }
 
+type MessageSlot = {
+  idx: number;
+  options?: {
+    attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage;
+    isTurnEnd?: boolean; writtenFiles?: WrittenFile[]; createdRoutines?: CreatedRoutine[];
+    turnDurationSeconds?: number; turnTiming?: string; isProcess?: boolean; steered?: boolean;
+  };
+};
+type ChatGroup = MessageSlot | { kind: "live"; firstIdx: number; startedAt?: number } | {
+  kind: "process"; firstIdx: number; boundaryIdx: number; endIdx: number; finalAssistantIdx: number;
+  processStartIdx: number; processRefIdx?: number; turnStartTime?: number; processDurationSeconds?: number;
+  processMessages: MessageSlot[]; processToolCount: number; revealProcess: boolean; steered: boolean; isLiveTail: boolean;
+};
+
 function latchedLiveProcessSummary(
   confirmed: string | null,
   active: boolean,
@@ -1687,23 +1701,25 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     () => messages.filter((message, index) => !isHiddenCustomMessage(message) && (groupBoundaries.has(index) || message.role === "assistant" || (message.role === "toolResult" && !message.isError && getImageGenerationResult(message.details)))),
     [messages, groupBoundaries],
   );
-  // Stable Map identity: `messages` doesn't change during streaming updates
-  // (the streaming message lives in streamState), so memoized MessageViews
-  // skip re-rendering on every message_update event. An inline `new Map()`
-  // here used to defeat MessageView's memo() on each streamed chunk.
-  const toolResultsMap = useMemo(() => {
-    const map = new Map(activeToolResults);
+  const persistedToolResultsMap = useMemo(() => {
+    const map = new Map<string, ToolResultMessage>();
     for (const msg of messages) {
-      if (msg.role === "toolResult") {
-        map.set((msg as ToolResultMessage).toolCallId, msg as ToolResultMessage);
-      }
+      if (msg.role === "toolResult") map.set(msg.toolCallId, msg);
     }
     return map;
-  }, [activeToolResults, messages]);
+  }, [messages]);
+  const liveToolResultsMap = useMemo(() => {
+    if (!activeToolResults.size) return persistedToolResultsMap;
+    const map = new Map(persistedToolResultsMap);
+    for (const [id, partial] of activeToolResults) {
+      if (!map.has(id)) map.set(id, partial);
+    }
+    return map;
+  }, [activeToolResults, persistedToolResultsMap]);
   const questionState = useMemo(() => findAskUserAnswers(
     // While a history message is being edited, a send goes to that edit, not after the question.
-    messages, toolResultsMap, !sessionBusy && !isCompacting && !streamState.isStreaming && !loading && editEntryId === null,
-  ), [messages, toolResultsMap, sessionBusy, isCompacting, streamState.isStreaming, loading, editEntryId]);
+    messages, persistedToolResultsMap, !sessionBusy && !isCompacting && !streamState.isStreaming && !loading && editEntryId === null,
+  ), [messages, persistedToolResultsMap, sessionBusy, isCompacting, streamState.isStreaming, loading, editEntryId]);
   const completedAssistantParts = useMemo(() => messages.map((message) => (
     message.role === "assistant" ? partitionAssistantMessage(message) : null
   )), [messages]);
@@ -1721,10 +1737,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           .filter((message): message is AssistantMessage => message.role === "assistant");
         filesByIndex.set(
           finalAssistantIdx,
-          extractTurnWrittenFiles(turnMessages.flatMap((message) => message.content), toolResultsMap, messageCwd),
+          extractTurnWrittenFiles(turnMessages.flatMap((message) => message.content), persistedToolResultsMap, messageCwd),
         );
-        routinesByIndex.set(finalAssistantIdx, extractTurnCreatedRoutines(turnMessages.flatMap((message) => message.content), toolResultsMap));
-        activityByIndex.set(finalAssistantIdx, summarizeTurnActivity(turnMessages, toolResultsMap));
+        routinesByIndex.set(finalAssistantIdx, extractTurnCreatedRoutines(turnMessages.flatMap((message) => message.content), persistedToolResultsMap));
+        activityByIndex.set(finalAssistantIdx, summarizeTurnActivity(turnMessages, persistedToolResultsMap));
       }
       idx = endIdx;
     }
@@ -1732,7 +1748,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     const lastBoundary = Math.max(-1, ...groupBoundaries.keys());
     const lastTurnFiles = [...filesByIndex].find(([index]) => index > lastBoundary)?.[1].map((file) => file.filePath) ?? [];
     return { writtenFilesByAssistantIndex: filesByIndex, routinesByAssistantIndex: routinesByIndex, turnActivityByAssistantIndex: activityByIndex, lastTurnFiles };
-  }, [completedAssistantParts, groupBoundaries, messageCwd, messages, toolResultsMap]);
+  }, [completedAssistantParts, groupBoundaries, messageCwd, messages, persistedToolResultsMap]);
   useEffect(() => { onTurnFilesChange?.(lastTurnFiles, messageCwd ?? null); }, [lastTurnFiles, messageCwd, onTurnFilesChange]);
   const inputHistory = useMemo(() => {
     const seen = new Set<string>();
@@ -1868,6 +1884,226 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const streamingParts = streamingAssistant
     ? partitionAssistantMessage(streamingAssistant, { isStreaming: true })
     : { processMessage: null, answerMessage: null };
+
+  const locateEntryId = resolveActiveLocateEntryId({
+    outline: pendingOutlineJump
+      ? { entryId: pendingOutlineJump.entryId, aborted: pendingOutlineJump.signal.aborted }
+      : null,
+    search: pendingSearchScroll
+      ? { entryId: pendingSearchScroll.entryId, matchesTarget: pendingSearchScroll === searchTarget }
+      : null,
+    restore: pendingScrollRestore
+      ? { entryId: pendingScrollRestore.anchorEntryId }
+      : null,
+  });
+  // Only the presence of a streaming process changes the slot layout, not its text or tool output.
+  const hasStreamingProcess = Boolean(streamingParts.processMessage);
+  const { groups, lastBoundaryIdx, visibleRefIndexByMessage, outlineTargetIndex } = useMemo(() => {
+    // A subagent notification triggers a model turn without posing as
+    // a user message, so it is a grouping boundary but not a chat anchor.
+    let lastBoundaryIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (groupBoundaries.has(i)) { lastBoundaryIdx = i; break; }
+    }
+
+    const visibleRefIndexByMessage = new Map<number, number>();
+    let refIdx = 0;
+    messages.forEach((msg, idx) => {
+      if (isHiddenCustomMessage(msg) || questionState.cardAnswerIndexes.has(idx)) return;
+      const persistedImage = (msg.role === "toolResult" && !msg.isError)
+        || (msg.role === "custom" && msg.customType === IMAGE_RESULT_TYPE)
+        ? getImageGenerationResult(msg.details)
+        : null;
+      if (groupBoundaries.has(idx) || msg.role === "assistant" || persistedImage) {
+        visibleRefIndexByMessage.set(idx, refIdx++);
+      }
+    });
+    const groups: ChatGroup[] = [];
+    let outlineTargetIndex = -1;
+    const markOutlineTarget = (slotEntryIds: Array<string | undefined>) => {
+      outlineTargetIndex = nextOutlineTargetIndex(
+        outlineTargetIndex,
+        groups.length,
+        slotEntryIds,
+        locateEntryId,
+      );
+    };
+    for (let idx = 0; idx < messages.length;) {
+      const boundary = groupBoundaries.get(idx);
+      const hasBoundary = boundary !== undefined;
+      const hasAnchor = boundary?.anchor === true;
+      const boundaryIdx = hasBoundary ? idx : -1;
+      const notificationStartsProcess = boundaryIdx >= 0 && isSubagentNotificationMessage(messages[boundaryIdx]);
+      let endIdx = hasBoundary ? idx + 1 : idx;
+      while (endIdx < messages.length && !groupBoundaries.has(endIdx)) endIdx += 1;
+      const firstIdx = hasBoundary ? boundaryIdx : idx;
+      const processStartIdx = notificationStartsProcess ? boundaryIdx : boundaryIdx + 1;
+
+      const finalAssistantIdx = findFinalAssistantIndex(messages, boundaryIdx, endIdx);
+      const isLiveTail = (sessionBusy || streamState.isStreaming) && endIdx === messages.length && boundaryIdx === lastBoundaryIdx;
+
+      if (finalAssistantIdx === -1 && !notificationStartsProcess) {
+        for (let renderIdx = firstIdx; renderIdx < endIdx; renderIdx++) {
+          if (isHiddenCustomMessage(messages[renderIdx])) continue;
+          markOutlineTarget([entryIds[renderIdx]]);
+          groups.push({ idx: renderIdx });
+        }
+        if (isLiveTail && hasStreamingProcess) {
+          groups.push({ kind: "live", firstIdx, startedAt: boundary?.startedAt });
+        }
+        idx = endIdx;
+        continue;
+      }
+
+      if (hasAnchor) {
+        markOutlineTarget([entryIds[boundaryIdx]]);
+        groups.push({ idx: boundaryIdx });
+      }
+
+      const finalParts = completedAssistantParts[finalAssistantIdx];
+      const finalAnswerMessage = finalParts?.answerMessage ?? null;
+      const processEndIdx = finalAssistantIdx >= 0 ? finalAssistantIdx : endIdx - 1;
+
+      const processMessages: MessageSlot[] = [];
+      const processEntryIds: string[] = [];
+      const promotedAnswers: { idx: number; message: AssistantMessage }[] = [];
+      let processToolCount = 0;
+      let processRefIdx: number | undefined;
+      let revealProcess = false;
+      let processStartTime: number | undefined;
+      let processEndTime: number | undefined;
+
+      for (let processIdx = processStartIdx; processIdx <= processEndIdx; processIdx++) {
+        const processMessage = messages[processIdx];
+        if (typeof processMessage.timestamp === "number" && Number.isFinite(processMessage.timestamp)) {
+          processStartTime = processStartTime === undefined ? processMessage.timestamp : Math.min(processStartTime, processMessage.timestamp);
+          processEndTime = processEndTime === undefined ? processMessage.timestamp : Math.max(processEndTime, processMessage.timestamp);
+        }
+        if (processMessage.role === "assistant" && typeof processMessage.completedAt === "number" && Number.isFinite(processMessage.completedAt)) {
+          processEndTime = processEndTime === undefined ? processMessage.completedAt : Math.max(processEndTime, processMessage.completedAt);
+        }
+        if (processMessage.role === "custom") {
+          // Not counted either: a turn whose only extra is a hidden message has no process details.
+          if (isHiddenCustomMessage(processMessage)) continue;
+          processRefIdx ??= visibleRefIndexByMessage.get(processIdx);
+          revealProcess ||= Boolean(locateEntryId && locateEntryId === entryIds[processIdx]);
+          if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
+          processMessages.push({ idx: processIdx, options: { attachRef: false, keyPrefix: "process", isProcess: true } });
+          continue;
+        }
+        if (processMessage.role === "bashExecution") {
+          // Shell cards between an extension anchor and its answer must not disappear into the fold.
+          markOutlineTarget([entryIds[processIdx]]);
+          groups.push({ idx: processIdx });
+          continue;
+        }
+        if (processMessage.role !== "assistant") continue;
+        const parts = completedAssistantParts[processIdx];
+        if (processIdx !== finalAssistantIdx && parts?.answerMessage) {
+          promotedAnswers.push({ idx: processIdx, message: parts.answerMessage });
+        }
+        const message = parts?.processMessage
+          ?? (processMessage.stopReason === "length" && !parts?.answerMessage ? processMessage : null);
+        if (!message) continue;
+        const blocks = getDisplayableAssistantBlocks(message);
+        const hasError = Boolean(getAssistantErrorMessage(message));
+        if (blocks.length === 0 && !hasError && message.stopReason !== "length") continue;
+        processRefIdx ??= visibleRefIndexByMessage.get(processIdx);
+        processToolCount += countToolCallBlocks(blocks);
+        revealProcess ||= Boolean(
+          locateEntryId
+          && entryIds[processIdx] === locateEntryId
+          && (!searchBlock || pendingSearchScroll?.entryId !== locateEntryId || blocks.includes(searchBlock)),
+        );
+        if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
+        processMessages.push({ idx: processIdx, options: {
+          attachRef: false,
+          keyPrefix: "process",
+          messageOverride: message,
+          isTurnEnd: false,
+          isProcess: true,
+        } });
+      }
+      // A run cut by a steering message ends mid tool use with the steer as the next group;
+      // it gets the same footer as a stopped turn instead of a bare header.
+      const steered = !finalAnswerMessage && finalAssistantIdx >= 0 && !isLiveTail
+        && (messages[finalAssistantIdx] as AssistantMessage).stopReason === "toolUse"
+        && messages[endIdx]?.role === "user";
+      // A turn a steer or a subagent report cut after its tool calls ends with their results.
+      for (let resultIdx = processEndIdx + 1; resultIdx < endIdx; resultIdx++) {
+        const result = messages[resultIdx];
+        if (result.role === "toolResult" && typeof result.timestamp === "number" && Number.isFinite(result.timestamp)) {
+          processEndTime = processEndTime === undefined ? result.timestamp : Math.max(processEndTime, result.timestamp);
+        }
+      }
+      const turnStartTime = typeof boundary?.startedAt === "number" && Number.isFinite(boundary.startedAt)
+        ? boundary.startedAt
+        : processStartTime;
+      const processDurationSeconds = elapsedProcessSeconds(turnStartTime ?? processStartTime, processEndTime);
+      if (processMessages.length || (isLiveTail && hasStreamingProcess)) {
+        markOutlineTarget(processEntryIds);
+        groups.push({ kind: "process", firstIdx, boundaryIdx, endIdx, finalAssistantIdx, processStartIdx,
+          processRefIdx, turnStartTime, processDurationSeconds, processMessages, processToolCount, revealProcess, steered, isLiveTail });
+      }
+      for (let imageIdx = firstIdx; imageIdx <= processEndIdx; imageIdx++) {
+        const imageMessage = messages[imageIdx];
+        if (imageMessage.role !== "toolResult" || imageMessage.isError || !getImageGenerationResult(imageMessage.details)) continue;
+        markOutlineTarget([entryIds[imageIdx]]);
+        groups.push({ idx: imageIdx });
+      }
+
+      for (const promoted of promotedAnswers) {
+        markOutlineTarget([entryIds[promoted.idx]]);
+        groups.push({ idx: promoted.idx, options: {
+          keyPrefix: "promoted",
+          messageOverride: promoted.message,
+        } });
+      }
+      if (finalAnswerMessage) {
+        const timing = formatModelTiming(turnModelTiming(
+          messages.slice(processStartIdx, processEndIdx + 1).filter((m): m is AssistantMessage => m.role === "assistant"),
+        ));
+        markOutlineTarget([entryIds[finalAssistantIdx]]);
+        groups.push({ idx: finalAssistantIdx, options: {
+          isTurnEnd: true,
+          messageOverride: finalAnswerMessage,
+          writtenFiles: writtenFilesByAssistantIndex.get(finalAssistantIdx),
+          createdRoutines: routinesByAssistantIndex.get(finalAssistantIdx),
+          turnDurationSeconds: elapsedProcessSeconds(
+            turnStartTime ?? processStartTime,
+            (messages[finalAssistantIdx] as AssistantMessage).completedAt ?? messages[finalAssistantIdx].timestamp,
+          ),
+          turnTiming: timing?.text,
+        } });
+      }
+      if (steered) {
+        const steeredMessage = messages[finalAssistantIdx] as AssistantMessage;
+        groups.push({ idx: finalAssistantIdx, options: {
+          keyPrefix: "steered",
+          attachRef: false,
+          isTurnEnd: true,
+          steered: true,
+          messageOverride: { ...steeredMessage, content: [] },
+          turnDurationSeconds: processDurationSeconds,
+          turnTiming: formatModelTiming(turnModelTiming(
+            messages.slice(processStartIdx, processEndIdx + 1).filter((m): m is AssistantMessage => m.role === "assistant"),
+          ))?.text,
+        } });
+      }
+      if (finalAssistantIdx >= 0) {
+        for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
+          if (isHiddenCustomMessage(messages[renderIdx])) continue;
+          markOutlineTarget([entryIds[renderIdx]]);
+          groups.push({ idx: renderIdx });
+        }
+      }
+      idx = endIdx;
+    }
+    return { groups, lastBoundaryIdx, visibleRefIndexByMessage, outlineTargetIndex };
+  }, [messages, groupBoundaries, questionState.cardAnswerIndexes, entryIds, completedAssistantParts, locateEntryId,
+    sessionBusy, streamState.isStreaming, hasStreamingProcess, pendingSearchScroll?.entryId, searchBlock,
+    writtenFilesByAssistantIndex, routinesByAssistantIndex]);
+
   const wasFocusedPaneRef = useRef(isFocusedPane);
   useLayoutEffect(() => {
     const wasFocused = wasFocusedPaneRef.current;
@@ -2211,31 +2447,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
             <div ref={messageContentRef} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
             {(() => {
-              // A subagent notification triggers a model turn without posing as
-              // a user message, so it is a grouping boundary but not a chat anchor.
-              let lastBoundaryIdx = -1;
-              for (let i = messages.length - 1; i >= 0; i--) {
-                if (groupBoundaries.has(i)) { lastBoundaryIdx = i; break; }
-              }
-
-              const visibleRefIndexByMessage = new Map<number, number>();
-              let refIdx = 0;
-              messages.forEach((msg, idx) => {
-                if (isHiddenCustomMessage(msg) || questionState.cardAnswerIndexes.has(idx)) return;
-                const persistedImage = (msg.role === "toolResult" && !msg.isError)
-                  || (msg.role === "custom" && msg.customType === IMAGE_RESULT_TYPE)
-                  ? getImageGenerationResult(msg.details)
-                  : null;
-                if (groupBoundaries.has(idx) || msg.role === "assistant" || persistedImage) {
-                  visibleRefIndexByMessage.set(idx, refIdx++);
-                }
-              });
-
               const attachVisibleRef = (refIndex: number) => (el: HTMLDivElement | null) => {
                 messageRefs.current[refIndex] = el;
               };
 
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; isTurnEnd?: boolean; writtenFiles?: WrittenFile[]; createdRoutines?: CreatedRoutine[]; turnDurationSeconds?: number; turnTiming?: string; isProcess?: boolean; steered?: boolean } = {}): ReactNode => {
+              const renderMessage = (idx: number, options: MessageSlot["options"] = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (isHiddenCustomMessage(msg)) return null;
                 // An answer clicked on an ask_user card: the card shows it (Grok-style), no bubble.
@@ -2270,7 +2486,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     modelName={options.isTurnEnd && msg.role === "assistant"
                       ? getModelDisplayName(msg.provider ?? "", msg.model ?? "", modelNames)
                       : undefined}
-                    toolResults={toolResultsMap}
+                    toolResults={idx > lastBoundaryIdx && msg.role === "assistant" && activeToolResults.size > 0
+                      && msg.content?.some((block) => block.type === "toolCall" && activeToolResults.has(block.toolCallId))
+                      ? liveToolResultsMap : persistedToolResultsMap}
                     questionAnswers={questionState.answers}
                     activeQuestionId={questionState.activeQuestionId}
                     onAnswer={handleChatSend}
@@ -2327,167 +2545,60 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 );
               };
 
-              const locateEntryId = resolveActiveLocateEntryId({
-                outline: pendingOutlineJump
-                  ? { entryId: pendingOutlineJump.entryId, aborted: pendingOutlineJump.signal.aborted }
-                  : null,
-                search: pendingSearchScroll
-                  ? { entryId: pendingSearchScroll.entryId, matchesTarget: pendingSearchScroll === searchTarget }
-                  : null,
-                restore: pendingScrollRestore
-                  ? { entryId: pendingScrollRestore.anchorEntryId }
-                  : null,
-              });
-              const rendered: ReactNode[] = [];
-              let outlineTargetIndex = -1;
-              const markOutlineTarget = (slotEntryIds: Array<string | undefined>) => {
-                outlineTargetIndex = nextOutlineTargetIndex(
-                  outlineTargetIndex,
-                  rendered.length,
-                  slotEntryIds,
-                  locateEntryId,
-                );
-              };
-              for (let idx = 0; idx < messages.length;) {
-                const boundary = groupBoundaries.get(idx);
-                const hasBoundary = boundary !== undefined;
-                const hasAnchor = boundary?.anchor === true;
-                const boundaryIdx = hasBoundary ? idx : -1;
-                const notificationStartsProcess = boundaryIdx >= 0 && isSubagentNotificationMessage(messages[boundaryIdx]);
-                let endIdx = hasBoundary ? idx + 1 : idx;
-                while (endIdx < messages.length && !groupBoundaries.has(endIdx)) endIdx += 1;
-                const firstIdx = hasBoundary ? boundaryIdx : idx;
-                const processStartIdx = notificationStartsProcess ? boundaryIdx : boundaryIdx + 1;
-
-                const finalAssistantIdx = findFinalAssistantIndex(messages, boundaryIdx, endIdx);
-                const isLiveTail = (sessionBusy || streamState.isStreaming) && endIdx === messages.length && boundaryIdx === lastBoundaryIdx;
-
-                if (finalAssistantIdx === -1 && !notificationStartsProcess) {
-                  for (let renderIdx = firstIdx; renderIdx < endIdx; renderIdx++) {
-                    if (isHiddenCustomMessage(messages[renderIdx])) continue;
-                    markOutlineTarget([entryIds[renderIdx]]);
-                    rendered.push(renderMessage(renderIdx));
-                  }
-                  if (isLiveTail && streamingParts.processMessage) {
-                    markOutlineTarget([]);
-                    const liveProcessActive = isLiveProcessActivity(true, streamState.isStreaming, streamingAssistant, agentPhase, Boolean(streamingParts.answerMessage), isCompacting);
-                    const turnStartTime = typeof boundary?.startedAt === "number" && Number.isFinite(boundary.startedAt)
-                      ? boundary.startedAt
-                      : streamingParts.processMessage.timestamp;
-                    const streamingDuration = elapsedProcessSeconds(
-                      turnStartTime,
-                      streamingParts.processMessage.completedAt,
-                    );
-                    rendered.push(
-                      <div key={`process-group-${messageKeys[firstIdx]}`}>
-                        <ProcessDetailsGroup
-                          messageCount={1}
-                          toolCallCount={countToolCallBlocks(streamingParts.processMessage.content ?? [])}
-                          durationSeconds={streamingDuration}
-                          startTime={turnStartTime}
-                          defaultExpanded
-                          isMobile={isMobile}
-                          activeStepSummary={latchedLiveProcessSummary(
-                            liveProcessSummary(streamingParts.processMessage, agentPhase, t, isCompacting),
-                            liveProcessActive,
-                            liveProcessSummaryRef,
-                            t("chat.thinking"),
-                            isCompacting ? t("chat.compacting") : null,
-                          )}
-                          isStreaming={liveProcessActive}
-                          t={t}
-                        >
-                          <MessageView
-                            key="streaming-process-view"
-                            message={streamingParts.processMessage}
-                            isStreaming
-                            isProcess
-                            toolResults={toolResultsMap}
-                            questionAnswers={questionState.answers}
-                            activeQuestionId={questionState.activeQuestionId}
-                            onAnswer={handleChatSend}
-                            cwd={messageCwd}
-                            onOpenFile={openFileFromSession}
-                            onOpenSession={onOpenSession}
-                          />
-                        </ProcessDetailsGroup>
-                      </div>,
-                    );
-                  }
-                  idx = endIdx;
-                  continue;
-                }
-
-                if (hasAnchor) {
-                  markOutlineTarget([entryIds[boundaryIdx]]);
-                  rendered.push(renderMessage(boundaryIdx));
-                }
-
-                const finalParts = completedAssistantParts[finalAssistantIdx];
-                const finalAnswerMessage = finalParts?.answerMessage ?? null;
-                const processEndIdx = finalAssistantIdx >= 0 ? finalAssistantIdx : endIdx - 1;
-
-                const processViews: ReactNode[] = [];
-                const processEntryIds: string[] = [];
-                const promotedAnswers: { idx: number; message: AssistantMessage }[] = [];
-                let processToolCount = 0;
-                let processRefIdx: number | undefined;
-                let revealProcess = false;
-                let processStartTime: number | undefined;
-                let processEndTime: number | undefined;
-
-                for (let processIdx = processStartIdx; processIdx <= processEndIdx; processIdx++) {
-                  const processMessage = messages[processIdx];
-                  if (typeof processMessage.timestamp === "number" && Number.isFinite(processMessage.timestamp)) {
-                    processStartTime = processStartTime === undefined ? processMessage.timestamp : Math.min(processStartTime, processMessage.timestamp);
-                    processEndTime = processEndTime === undefined ? processMessage.timestamp : Math.max(processEndTime, processMessage.timestamp);
-                  }
-                  if (processMessage.role === "assistant" && typeof processMessage.completedAt === "number" && Number.isFinite(processMessage.completedAt)) {
-                    processEndTime = processEndTime === undefined ? processMessage.completedAt : Math.max(processEndTime, processMessage.completedAt);
-                  }
-                  if (processMessage.role === "custom") {
-                    // Not counted either: a turn whose only extra is a hidden message has no process details.
-                    if (isHiddenCustomMessage(processMessage)) continue;
-                    processRefIdx ??= visibleRefIndexByMessage.get(processIdx);
-                    revealProcess ||= Boolean(locateEntryId && locateEntryId === entryIds[processIdx]);
-                    if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
-                    processViews.push(renderMessage(processIdx, { attachRef: false, keyPrefix: "process", isProcess: true }));
-                    continue;
-                  }
-                  if (processMessage.role === "bashExecution") {
-                    // Shell cards between an extension anchor and its answer must not disappear into the fold.
-                    markOutlineTarget([entryIds[processIdx]]);
-                    rendered.push(renderMessage(processIdx));
-                    continue;
-                  }
-                  if (processMessage.role !== "assistant") continue;
-                  const parts = completedAssistantParts[processIdx];
-                  if (processIdx !== finalAssistantIdx && parts?.answerMessage) {
-                    promotedAnswers.push({ idx: processIdx, message: parts.answerMessage });
-                  }
-                  const message = parts?.processMessage
-                    ?? (processMessage.stopReason === "length" && !parts?.answerMessage ? processMessage : null);
-                  if (!message) continue;
-                  const blocks = getDisplayableAssistantBlocks(message);
-                  const hasError = Boolean(getAssistantErrorMessage(message));
-                  if (blocks.length === 0 && !hasError && message.stopReason !== "length") continue;
-                  processRefIdx ??= visibleRefIndexByMessage.get(processIdx);
-                  processToolCount += countToolCallBlocks(blocks);
-                  revealProcess ||= Boolean(
-                    locateEntryId
-                    && entryIds[processIdx] === locateEntryId
-                    && (!searchBlock || pendingSearchScroll?.entryId !== locateEntryId || blocks.includes(searchBlock)),
+              const renderGroup = (group: ChatGroup) => {
+                if (!("kind" in group)) return renderMessage(group.idx, group.options);
+                const { firstIdx } = group;
+                if (group.kind === "live") {
+                  if (!streamingParts.processMessage) return null;
+                  const liveProcessActive = isLiveProcessActivity(true, streamState.isStreaming, streamingAssistant, agentPhase, Boolean(streamingParts.answerMessage), isCompacting);
+                  const turnStartTime = typeof group.startedAt === "number" && Number.isFinite(group.startedAt)
+                    ? group.startedAt
+                    : streamingParts.processMessage.timestamp;
+                  const streamingDuration = elapsedProcessSeconds(
+                    turnStartTime,
+                    streamingParts.processMessage.completedAt,
                   );
-                  if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
-                  processViews.push(renderMessage(processIdx, {
-                    attachRef: false,
-                    keyPrefix: "process",
-                    messageOverride: message,
-                    isTurnEnd: false,
-                    isProcess: true,
-                  }));
+                  return (
+                    <div key={`process-group-${messageKeys[firstIdx]}`}>
+                      <ProcessDetailsGroup
+                        messageCount={1}
+                        toolCallCount={countToolCallBlocks(streamingParts.processMessage.content ?? [])}
+                        durationSeconds={streamingDuration}
+                        startTime={turnStartTime}
+                        defaultExpanded
+                        isMobile={isMobile}
+                        activeStepSummary={latchedLiveProcessSummary(
+                          liveProcessSummary(streamingParts.processMessage, agentPhase, t, isCompacting),
+                          liveProcessActive,
+                          liveProcessSummaryRef,
+                          t("chat.thinking"),
+                          isCompacting ? t("chat.compacting") : null,
+                        )}
+                        isStreaming={liveProcessActive}
+                        t={t}
+                      >
+                        <MessageView
+                          key="streaming-process-view"
+                          message={streamingParts.processMessage}
+                          isStreaming
+                          isProcess
+                          toolResults={liveToolResultsMap}
+                          questionAnswers={questionState.answers}
+                          activeQuestionId={questionState.activeQuestionId}
+                          onAnswer={handleChatSend}
+                          cwd={messageCwd}
+                          onOpenFile={openFileFromSession}
+                          onOpenSession={onOpenSession}
+                        />
+                      </ProcessDetailsGroup>
+                    </div>
+                  );
                 }
-
+                const { boundaryIdx, endIdx, finalAssistantIdx, processStartIdx, processRefIdx, turnStartTime, processDurationSeconds,
+                  processMessages, revealProcess, steered, isLiveTail } = group;
+                const finalAnswerMessage = completedAssistantParts[finalAssistantIdx]?.answerMessage;
+                let processToolCount = group.processToolCount;
+                const processViews = processMessages.map(({ idx, options }) => renderMessage(idx, options));
                 if (isLiveTail && streamingParts.processMessage) {
                   processToolCount += countToolCallBlocks(streamingParts.processMessage.content ?? []);
                   processViews.push(
@@ -2496,7 +2607,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                       message={streamingParts.processMessage}
                       isStreaming
                       isProcess
-                      toolResults={toolResultsMap}
+                      toolResults={liveToolResultsMap}
                       questionAnswers={questionState.answers}
                       activeQuestionId={questionState.activeQuestionId}
                       onAnswer={handleChatSend}
@@ -2518,11 +2629,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 );
                 // Once the answer streams every step has finished, so the header already says what the turn did.
                 const answeringLive = !finalAnswerMessage && isLiveTail && Boolean(streamingParts.answerMessage) && !liveProcessActive;
-                // A run cut by a steering message ends mid tool use with the steer as the next group;
-                // it gets the same footer as a stopped turn instead of a bare header.
-                const steered = !finalAnswerMessage && finalAssistantIdx >= 0 && !isLiveTail
-                  && (messages[finalAssistantIdx] as AssistantMessage).stopReason === "toolUse"
-                  && messages[endIdx]?.role === "user";
                 const activeStepSummary = latchedLiveProcessSummary(
                   liveProcessSummary(streamingAssistant, agentPhase, t, isCompacting),
                   liveProcessActive,
@@ -2530,18 +2636,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   t("chat.thinking"),
                   isCompacting ? t("chat.compacting") : null,
                 );
-
-                // A turn a steer or a subagent report cut after its tool calls ends with their results.
-                for (let resultIdx = processEndIdx + 1; resultIdx < endIdx; resultIdx++) {
-                  const result = messages[resultIdx];
-                  if (result.role === "toolResult" && typeof result.timestamp === "number" && Number.isFinite(result.timestamp)) {
-                    processEndTime = processEndTime === undefined ? result.timestamp : Math.max(processEndTime, result.timestamp);
-                  }
-                }
-                const turnStartTime = typeof boundary?.startedAt === "number" && Number.isFinite(boundary.startedAt)
-                  ? boundary.startedAt
-                  : processStartTime;
-                const processDurationSeconds = elapsedProcessSeconds(turnStartTime ?? processStartTime, processEndTime);
                 let activityLabel: string | null = null;
                 if (finalAnswerMessage) {
                   activityLabel = formatTurnActivity(
@@ -2555,100 +2649,42 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     .concat(isLiveTail && streamingParts.processMessage ? [streamingParts.processMessage] : []);
                   // An interrupted or failed turn has no footer, so its duration stays in the header.
                   activityLabel = formatTurnActivity(
-                    extractTurnWrittenFiles(turnMessages.flatMap((message) => message.content), toolResultsMap, messageCwd).length,
-                    summarizeTurnActivity(turnMessages, toolResultsMap),
+                    extractTurnWrittenFiles(turnMessages.flatMap((message) => message.content), persistedToolResultsMap, messageCwd).length,
+                    summarizeTurnActivity(turnMessages, persistedToolResultsMap),
                     t,
                     answeringLive || steered ? undefined : processDurationSeconds,
                   ) || null;
                 }
-
-                if (processViews.length > 0) {
-                  markOutlineTarget(processEntryIds);
-                  rendered.push(
-                    <div
-                      key={`process-group-${messageKeys[firstIdx]}`}
-                      data-entry-id={entryIds[processStartIdx]}
-                      ref={processRefIdx === undefined ? undefined : (el) => { messageRefs.current[processRefIdx] = el; }}
+                return (
+                  <div
+                    key={`process-group-${messageKeys[firstIdx]}`}
+                    data-entry-id={entryIds[processStartIdx]}
+                    ref={processRefIdx === undefined ? undefined : (el) => { messageRefs.current[processRefIdx] = el; }}
+                  >
+                    <ProcessDetailsGroup
+                      messageCount={processViews.length}
+                      toolCallCount={processToolCount}
+                      durationSeconds={finalAnswerMessage || answeringLive || steered ? undefined : processDurationSeconds}
+                      activityLabel={activityLabel}
+                      startTime={turnStartTime}
+                      defaultExpanded={!finalAnswerMessage && endIdx === messages.length}
+                      reveal={revealProcess}
+                      isMobile={isMobile}
+                      activeStepSummary={activeStepSummary}
+                      isStreaming={liveProcessActive}
+                      t={t}
                     >
-                      <ProcessDetailsGroup
-                        messageCount={processViews.length}
-                        toolCallCount={processToolCount}
-                        durationSeconds={finalAnswerMessage || answeringLive || steered ? undefined : processDurationSeconds}
-                        activityLabel={activityLabel}
-                        startTime={turnStartTime ?? processStartTime}
-                        defaultExpanded={!finalAnswerMessage && endIdx === messages.length}
-                        reveal={revealProcess}
-                        isMobile={isMobile}
-                        activeStepSummary={activeStepSummary}
-                        isStreaming={liveProcessActive}
-                        t={t}
-                      >
-                        {processViews}
-                      </ProcessDetailsGroup>
-                    </div>,
-                  );
-                }
-
-                for (let imageIdx = firstIdx; imageIdx <= processEndIdx; imageIdx++) {
-                  const imageMessage = messages[imageIdx];
-                  if (imageMessage.role !== "toolResult" || imageMessage.isError || !getImageGenerationResult(imageMessage.details)) continue;
-                  markOutlineTarget([entryIds[imageIdx]]);
-                  rendered.push(renderMessage(imageIdx));
-                }
-
-                for (const promoted of promotedAnswers) {
-                  markOutlineTarget([entryIds[promoted.idx]]);
-                  rendered.push(renderMessage(promoted.idx, {
-                    keyPrefix: "promoted",
-                    messageOverride: promoted.message,
-                  }));
-                }
-                if (finalAnswerMessage) {
-                  const timing = formatModelTiming(turnModelTiming(
-                    messages.slice(processStartIdx, processEndIdx + 1).filter((m): m is AssistantMessage => m.role === "assistant"),
-                  ));
-                  markOutlineTarget([entryIds[finalAssistantIdx]]);
-                  rendered.push(renderMessage(finalAssistantIdx, {
-                    isTurnEnd: true,
-                    messageOverride: finalAnswerMessage,
-                    writtenFiles: writtenFilesByAssistantIndex.get(finalAssistantIdx),
-                    createdRoutines: routinesByAssistantIndex.get(finalAssistantIdx),
-                    turnDurationSeconds: elapsedProcessSeconds(
-                      turnStartTime ?? processStartTime,
-                      (messages[finalAssistantIdx] as AssistantMessage).completedAt ?? messages[finalAssistantIdx].timestamp,
-                    ),
-                    turnTiming: timing?.text,
-                  }));
-                }
-                if (steered) {
-                  const steeredMessage = messages[finalAssistantIdx] as AssistantMessage;
-                  rendered.push(renderMessage(finalAssistantIdx, {
-                    keyPrefix: "steered",
-                    attachRef: false,
-                    isTurnEnd: true,
-                    steered: true,
-                    messageOverride: { ...steeredMessage, content: [] },
-                    turnDurationSeconds: processDurationSeconds,
-                    turnTiming: formatModelTiming(turnModelTiming(
-                      messages.slice(processStartIdx, processEndIdx + 1).filter((m): m is AssistantMessage => m.role === "assistant"),
-                    ))?.text,
-                  }));
-                }
-                if (finalAssistantIdx >= 0) {
-                  for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
-                    if (isHiddenCustomMessage(messages[renderIdx])) continue;
-                    markOutlineTarget([entryIds[renderIdx]]);
-                    rendered.push(renderMessage(renderIdx));
-                  }
-                }
-                idx = endIdx;
-              }
+                      {processViews}
+                    </ProcessDetailsGroup>
+                  </div>
+                );
+              };
               // Count rendered groups, not raw live-turn messages: expanding the
               // window after a locate prepends content above the aligned target.
               const { startIndex, endIndex } = outlineTargetIndex >= 0
-                ? getOutlineMountedRange(rendered.length, outlineTargetIndex)
-                : getMountedRange(rendered.length, unmountedNewerCount, mountLimit);
-              mountedRangeRef.current = { startIndex, endIndex, totalCount: rendered.length };
+                ? getOutlineMountedRange(groups.length, outlineTargetIndex)
+                : getMountedRange(groups.length, unmountedNewerCount, mountLimit);
+              mountedRangeRef.current = { startIndex, endIndex, totalCount: groups.length };
               const hasMore = startIndex > 0 || hasEarlierMessages;
               return (
                 <>
@@ -2662,15 +2698,15 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                       {t("chat.loadEarlier")}
                     </button>
                   )}
-                  {rendered.slice(startIndex, endIndex)}
-                  {endIndex < rendered.length && (
+                  {groups.slice(startIndex, endIndex).map(renderGroup)}
+                  {endIndex < groups.length && (
                     <div ref={newerSentinelRef} className="py-3 text-center text-xs text-text-muted" />
                   )}
                 </>
               );
             })()}
             {streamState.isStreaming && streamingParts.answerMessage && (
-              <MessageView message={streamingParts.answerMessage} isStreaming toolResults={toolResultsMap} questionAnswers={questionState.answers} activeQuestionId={questionState.activeQuestionId} onAnswer={handleChatSend} cwd={messageCwd} onOpenFile={openFileFromSession} onOpenSession={onOpenSession} />
+              <MessageView message={streamingParts.answerMessage} isStreaming toolResults={liveToolResultsMap} questionAnswers={questionState.answers} activeQuestionId={questionState.activeQuestionId} onAnswer={handleChatSend} cwd={messageCwd} onOpenFile={openFileFromSession} onOpenSession={onOpenSession} />
             )}
             {/* create_routine waits on this card, inline where its tool call is (like a permission prompt). */}
             {routineApproval?.card && (

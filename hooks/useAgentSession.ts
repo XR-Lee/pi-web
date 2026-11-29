@@ -492,6 +492,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const isNearBottomRef = useRef(!opts.deferInitialScroll);
   const previousScrollTopRef = useRef(0);
   const smoothTextRef = useRef(false);
+  const pendingToolProgressRef = useRef(new Map<string, ToolResultMessage>());
+  const toolProgressFrameRef = useRef<number | null>(null);
   const streamDeltaFrameRef = useRef<number | null>(null);
   const pendingStreamDeltasRef = useRef<ClientAssistantMessageEvent[]>([]);
   const executeBashRef = useRef<(command: string, excludeFromContext: boolean) => Promise<void> | undefined>(undefined);
@@ -1345,6 +1347,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setAgentRunning(false);
     setAgentPhase(null);
     setRetryInfo(null);
+    pendingToolProgressRef.current.clear();
     setActiveToolResults(new Map());
     setToolClocks(NO_TOOL_CLOCKS);
     dispatch({ type: "end" });
@@ -1957,18 +1960,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const partialResult = event.partialResult as Partial<ToolResultMessage> | undefined;
         const content = partialResult?.content;
         if ((toolPresentation(name).as === "bash" || name === "powershell" || name === "Agent") && Array.isArray(content)) {
-          setActiveToolResults((prev) => {
-            const next = new Map(prev);
-            next.set(id, {
-              role: "toolResult",
-              toolCallId: id,
-              toolName: name,
-              content,
-              isError: partialResult?.isError,
-              details: partialResult?.details,
-            });
-            return next;
+          pendingToolProgressRef.current.set(id, {
+            role: "toolResult", toolCallId: id, toolName: name, content,
+            isError: partialResult?.isError, details: partialResult?.details,
           });
+          if (toolProgressFrameRef.current === null) {
+            toolProgressFrameRef.current = requestAnimationFrame(() => {
+              toolProgressFrameRef.current = null;
+              const updates = pendingToolProgressRef.current;
+              if (!updates.size) return;
+              pendingToolProgressRef.current = new Map();
+              setActiveToolResults((prev) => {
+                const next = new Map(prev);
+                for (const [key, partial] of updates) next.set(key, partial);
+                return next;
+              });
+            });
+          }
         }
         setAgentPhase((prev) => {
           const tools = prev?.kind === "running_tools" ? prev.tools : [];
@@ -1984,6 +1992,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "tool_execution_end": {
         const id = event.toolCallId as string;
+        pendingToolProgressRef.current.delete(id);
         onToolEnd?.(event.toolName as string);
         const now = performance.now();
         setToolClocks((prev) => applyToolClockEvent(prev, event, now));
@@ -3036,6 +3045,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     return () => {
       sessionHookMountedRef.current = false;
+      if (toolProgressFrameRef.current !== null) cancelAnimationFrame(toolProgressFrameRef.current);
+      toolProgressFrameRef.current = null;
+      pendingToolProgressRef.current.clear();
       if (streamDeltaFrameRef.current !== null) cancelAnimationFrame(streamDeltaFrameRef.current);
       streamDeltaFrameRef.current = null;
       pendingStreamDeltasRef.current = [];
