@@ -165,8 +165,8 @@ test("vertical wheel scrolls only an overflowing strip, preserving zoom and hori
 test("revealing a selected tab moves only its strip and focus cannot scroll ancestors", () => {
   const body = source.match(/useEffect\(\(\) => \{\n    const list = listRef.current;\n    const tab = activeTabRef.current;([^]*?)\n  \}, \[activeTabId, tabs\]\);/)?.[1];
   assert.ok(body);
-  const reveal = new Function("list", "tab", "activeTabRef", "focusAfterCloseRef", body);
-  const list = { scrollLeft: 100, getBoundingClientRect: () => ({ left: 200, right: 500 }) };
+  const reveal = new Function("list", "tab", "activeTabRef", "focusAfterCloseRef", body.replaceAll("<HTMLElement>", ""));
+  const list = { scrollLeft: 100, getBoundingClientRect: () => ({ left: 200, right: 500 }), closest: () => null };
   let focusOptions;
   const tab = { getBoundingClientRect: () => ({ left: 520, right: 600 }), focus(options) { focusOptions = options; } };
   const focus = { current: true };

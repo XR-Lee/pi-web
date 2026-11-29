@@ -57,7 +57,8 @@ export function TabBar({ tabs, activeTabId, onSelectTab, onPinTab, onCloseTab, o
   );
 
   useEffect(() => {
-    const list = listRef.current;
+    // The wheel scrolls the row this strip scrolls with (data-tab-scroller), fixed views included.
+    const list = listRef.current?.closest<HTMLElement>("[data-tab-scroller]") ?? listRef.current;
     if (!list) return;
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX) || list.scrollWidth <= list.clientWidth) return;
