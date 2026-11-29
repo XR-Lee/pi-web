@@ -117,7 +117,7 @@ export function timingCallsByAt(entries: readonly SessionEntry[]): Map<number, T
 
 function outputTokens(message: { usage?: { output?: unknown } }): number | undefined {
   const output = message.usage?.output;
-  return typeof output === "number" && Number.isFinite(output) && output >= 0 ? output : undefined;
+  return typeof output === "number" && Number.isFinite(output) && output > 0 ? output : undefined;
 }
 
 /** Whole-file fold; output tokens come from the matching assistant message's usage. */

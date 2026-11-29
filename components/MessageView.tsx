@@ -1454,7 +1454,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           onClick={() => setExpanded((v) => !v)}
         >
           <div className="step-icon" style={isError ? { color: "var(--danger)" } : undefined}>
-            <ToolIcon toolName={presentation.as} isError={isError} size={12} />
+            <ToolIcon toolName={subagent ? "Agent" : presentation.as} isError={isError} size={12} />
           </div>
           <span className="step-label" title={labelTitle ?? (presentation.label === block.toolName ? undefined : block.toolName)}>
             {toolLabel}
@@ -1685,22 +1685,22 @@ function ToolResultImages({ images, thumbnails = false }: { images: ImageContent
   return <ImageGallery images={items} variant={thumbnails ? "thumb" : "figure"} />;
 }
 
-type ResultDiff = { text: string; files?: never } | { files: SplitDiffFile[]; text?: never };
+type ResultDiff = ({ text: string; files?: never } | { files: SplitDiffFile[]; text?: never }) & { hideLineNumbers?: boolean };
 
 function PairedDiffResult({ diff }: {
   diff: ResultDiff;
 }) {
   return (
     <div className="step-body">
-      {diff.files ? <SplitDiffFiles files={diff.files} /> : <SplitPatchView text={diff.text} />}
+      {diff.files ? <SplitDiffFiles files={diff.files} hideLineNumbers={diff.hideLineNumbers} /> : <SplitPatchView text={diff.text} hideLineNumbers={diff.hideLineNumbers} />}
     </div>
   );
 }
 
-function SplitPatchView({ text }: { text: string }) {
+function SplitPatchView({ text, hideLineNumbers }: { text: string; hideLineNumbers?: boolean }) {
   const files = useMemo(() => parseUnifiedPatch(text), [text]);
   if (!files) return <PatchTextView text={text} />;
-  return <SplitDiffFiles files={files} />;
+  return <SplitDiffFiles files={files} hideLineNumbers={hideLineNumbers} />;
 }
 
 /**
@@ -1723,7 +1723,7 @@ function ApplyPatchView({ patch }: { patch: string }) {
   );
 }
 
-export function SplitDiffFiles({ files }: { files: SplitDiffFile[] }) {
+export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFile[]; hideLineNumbers?: boolean }) {
   const { t } = useI18n();
   const mobile = useIsMobile();
   const showFileHeaders = files.length > 1;
@@ -1770,12 +1770,12 @@ export function SplitDiffFiles({ files }: { files: SplitDiffFile[] }) {
                   </div>
                 );
               }
-              if ("cell" in row) return <SplitDiffCellView key={rowIndex} cell={row.cell} side="right" />;
+              if ("cell" in row) return <SplitDiffCellView key={rowIndex} cell={row.cell} side="right" hideLineNumbers={hideLineNumbers} />;
 
               return (
                 <div key={rowIndex} style={{ display: "contents" }}>
-                  <SplitDiffCellView cell={row.left} side="left" />
-                  <SplitDiffCellView cell={row.right} side="right" />
+                  <SplitDiffCellView cell={row.left} side="left" hideLineNumbers={hideLineNumbers} />
+                  <SplitDiffCellView cell={row.right} side="right" hideLineNumbers={hideLineNumbers} />
                 </div>
               );
             })}
@@ -1804,7 +1804,7 @@ function SplitDiffHeader({ title, side }: { title: string; side: "left" | "right
   );
 }
 
-function SplitDiffCellView({ cell, side }: { cell: SplitDiffCell; side: "left" | "right" }) {
+function SplitDiffCellView({ cell, side, hideLineNumbers }: { cell: SplitDiffCell; side: "left" | "right"; hideLineNumbers?: boolean }) {
   const bg =
     cell.type === "added"
       ? "color-mix(in srgb, var(--success) 12%, transparent)"
@@ -1827,7 +1827,7 @@ function SplitDiffCellView({ cell, side }: { cell: SplitDiffCell; side: "left" |
         borderRight: side === "left" ? "1px solid var(--border)" : "none",
       }}
     >
-      <span
+      {!hideLineNumbers && <span
         style={{
           width: 42,
           padding: "0 6px",
@@ -1840,7 +1840,7 @@ function SplitDiffCellView({ cell, side }: { cell: SplitDiffCell; side: "left" |
         }}
       >
         {cell.lineNo ?? ""}
-      </span>
+      </span>}
       <span
         style={{
           width: 18,
@@ -1933,13 +1933,11 @@ function getResultDiff(result: ToolResultMessage): ResultDiff | null {
   const details = (result as ToolResultMessage & { details?: unknown }).details;
   if (!isRecord(details)) return null;
 
+  const hideLineNumbers = isRecord(details.agy) && details.agy.lineNumbersUnknown === true;
   const patch = typeof details.patch === "string" ? details.patch : null;
-  if (patch) return { text: patch };
-
   const diff = typeof details.diff === "string" ? details.diff : null;
-  if (diff) return { text: diff };
-
-  return null;
+  const text = patch || diff;
+  return text ? { text, ...(hideLineNumbers && { hideLineNumbers: true }) } : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

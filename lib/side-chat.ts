@@ -1,4 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./model-config-validation";
+import { toolPresentation } from "./tool-names";
 import { splitQuotedPrompt } from "./quoted-selection";
 import { PRESET_READ_ONLY } from "./tool-presets";
 
@@ -61,6 +63,8 @@ export function sideChatToolGuard(pi: ExtensionAPI): void {
   pi.on("tool_call", (event, ctx) => {
     if (SIDE_CHAT_TOOLS.includes(event.toolName)) return;
     if (!sideChatParentId(ctx.sessionManager.getHeader())) return;
+    const presentation = toolPresentation(event.toolName, isRecord(event.input) ? event.input : undefined);
+    if (presentation.source && ["read", "search", "fetch"].includes(presentation.as)) return;
     return {
       block: true,
       reason: `${event.toolName} does not run in a side chat. Only ${SIDE_CHAT_TOOLS.join(", ")} run here: answer from the conversation.`,
