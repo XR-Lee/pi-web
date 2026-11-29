@@ -123,7 +123,7 @@ test("background completion waits across waves, respects Stop, and treats either
 test("idle reads require attention and carry only the last server-observed snapshot", () => {
   assert.match(source, /hasRecentAttention\(lastInputAtRef.current, performance.now\(\), document.visibilityState === "visible", document.hasFocus\(\)\)/);
   assert.match(source, /filter\(\(id\) => !observed.pendingIds.has\(id\)\)/);
-  assert.match(source, /JSON.stringify\(\{ readSessionIds, observedAt, readAtVersion: observed.readAtVersion \}\)/);
+  assert.match(source, /JSON.stringify\(\{ readSessionIds, observedAt, readAtVersion: observed.readAtVersion, completedAtVersion: observed.completedAtVersion \}\)/);
   assert.doesNotMatch(source, /markVisibleRead/);
 });
 
@@ -275,7 +275,7 @@ test("does not expose disk-backed actions for transient sessions", () => {
 });
 
 test("hides subagent rows and aggregates their state into the main session row", () => {
-  assert.match(source, /const projectFamilies = allFamilies\.filter\(\(family\) => workspaceKeyOf\(family\.root\) === project\.key\)/);
+  assert.match(source, /const projectFamilies = familiesByProject\.get\(project\.key\) \?\? \[\]/);
   assert.match(source, /familySessions\.some\(\(session\) => session\.id === selectedSessionId\)/);
   assert.match(source, /familySessions\.some\(\(session\) => activeSessionIds\.has\(session\.id\)\)/);
   assert.doesNotMatch(source, /function SessionTreeItem/);

@@ -15,7 +15,7 @@ test("expands process details when a completed turn has no final answer", () => 
 });
 
 test("marks only the separated final answer as the end of a turn", () => {
-  assert.match(source, /renderMessage\(finalAssistantIdx, \{\s*isTurnEnd: true,\s*messageOverride: finalAnswerMessage/);
+  assert.match(source, /idx: finalAssistantIdx, options: \{\s*isTurnEnd: true,\s*messageOverride: finalAnswerMessage/);
   // The second is a steered turn's answerless footer.
   assert.equal((source.match(/isTurnEnd: true/g) ?? []).length, 2);
   assert.match(source, /isTurnEnd=\{options\.isTurnEnd\}/);
@@ -26,7 +26,7 @@ test("folds a leading process prefix that has no user anchor", () => {
   assert.match(source, /const hasBoundary = boundary !== undefined/);
   assert.match(source, /const hasAnchor = boundary\?\.anchor === true/);
   assert.match(source, /const boundaryIdx = hasBoundary \? idx : -1/);
-  assert.match(source, /if \(hasAnchor\) \{\s*markOutlineTarget\(\[entryIds\[boundaryIdx\]\]\);\s*rendered\.push\(renderMessage\(boundaryIdx\)\);\s*\}/);
+  assert.match(source, /if \(hasAnchor\) \{\s*markOutlineTarget\(\[entryIds\[boundaryIdx\]\]\);\s*groups\.push\(\{ idx: boundaryIdx \}\);\s*\}/);
   assert.doesNotMatch(
     source,
     /if \(!isMessageGroupAnchor\(msg\)\) \{\s*rendered\.push\(renderMessage\(idx\)\)/,
@@ -55,11 +55,11 @@ test("shares inferred boundaries across grouping, activity, live tails and scrol
   assert.match(source, /if \(isHiddenCustomMessage\(msg\) \|\| questionState\.cardAnswerIndexes\.has\(idx\)\) return/);
   assert.match(source, /if \(groupBoundaries\.has\(index\)\)/);
   assert.match(source, /while \(endIdx < messages\.length && !groupBoundaries\.has\(endIdx\)\)/);
-  assert.equal((source.match(/\? boundary\.startedAt/g) ?? []).length, 2);
+  assert.match(source, /startedAt: boundary\?\.startedAt/);
 });
 
 test("renders shell cards between extension anchor and answer outside process details", () => {
-  assert.match(source, /if \(processMessage\.role === "bashExecution"\) \{[\s\S]*?markOutlineTarget\(\[entryIds\[processIdx\]\]\);\s*rendered\.push\(renderMessage\(processIdx\)\);\s*continue;/);
+  assert.match(source, /if \(processMessage\.role === "bashExecution"\) \{[\s\S]*?markOutlineTarget\(\[entryIds\[processIdx\]\]\);\s*groups\.push\(\{ idx: processIdx \}\);\s*continue;/);
 });
 
 test("passes activeStepSummary and renders telemetry indicator when streaming", () => {
@@ -119,7 +119,7 @@ test("does not treat promoted process text as the turn's final answer", () => {
 
 test("renders completed image tool results outside process details", () => {
   assert.match(source, /imageMessage\.role !== "toolResult"[\s\S]*?getImageGenerationResult\(imageMessage\.details\)/);
-  assert.match(source, /rendered\.push\(renderMessage\(imageIdx\)\)/);
+  assert.match(source, /groups\.push\(\{ idx: imageIdx \}\)/);
   assert.match(source, /const view = imageResult \? \([\s\S]*?<GeneratedImageResult/);
 });
 

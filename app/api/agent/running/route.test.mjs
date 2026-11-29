@@ -33,9 +33,16 @@ test("running poll shares server-clock reads for both panes, never reads active 
   now += 100; running = false;
   const done = await (await GET(new Request("http://localhost/api/agent/running"))).json();
   assert.equal(done.completedAt.root, now);
+  assert.ok(done.completedAtVersion > first.completedAtVersion);
+  const getKnown = async () => (await GET(new Request(`http://localhost/api/agent/running?completedAtVersion=${done.completedAtVersion}`))).json();
+  const same = await getKnown();
+  assert.equal(same.completedAtVersion, done.completedAtVersion);
+  assert.ok(!Object.hasOwn(same, "completedAt"));
   // A delayed request carries the time the page actually saw, not its arrival time.
   now += 100;
-  await post({ readSessionIds: ["root"], observedAt: first.serverNow });
+  const samePost = await (await post({ readSessionIds: ["root"], observedAt: first.serverNow, completedAtVersion: done.completedAtVersion })).json();
+  assert.equal(samePost.completedAtVersion, done.completedAtVersion);
+  assert.ok(!Object.hasOwn(samePost, "completedAt"));
   snapshot = await (await GET(new Request("http://localhost/api/agent/running"))).json();
   assert.ok(snapshot.readAt.root < snapshot.completedAt.root);
   await post({ readSessionIds: ["root", "other-pane"], observedAt: snapshot.serverNow });
@@ -47,7 +54,11 @@ test("running poll shares server-clock reads for both panes, never reads active 
   now += 100;
   await post({ readSessionIds: ["root"], observedAt: snapshot.serverNow });
   assert.equal(await readFile(path, "utf8"), bytes);
-  for (const body of [null, {}, { readSessionIds: [] }, { readSessionIds: ["__proto__"], observedAt: now }, { readSessionIds: ["root"], observedAt: now + 1 }, { readSessionIds: ["root"], observedAt: "1" }]) assert.equal((await post(body)).status, 400);
+  running = true;
+  const restarted = await getKnown();
+  assert.ok(restarted.completedAtVersion > done.completedAtVersion);
+  assert.deepEqual(restarted.completedAt, {});
+  for (const body of [{ readSessionIds: ["root"], observedAt: now, completedAtVersion: {} }, null, {}, { readSessionIds: [] }, { readSessionIds: ["__proto__"], observedAt: now }, { readSessionIds: ["root"], observedAt: now + 1 }, { readSessionIds: ["root"], observedAt: "1" }]) assert.equal((await post(body)).status, 400);
   assert.equal((await POST(new Request("http://localhost/api/agent/running", { method: "POST", body: "x".repeat(4097) }))).status, 413);
 });
 

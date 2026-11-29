@@ -19,19 +19,27 @@ const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_STATUS_MAX_BUFFER = 8 * 1024 * 1024;
 
-async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFER): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", cwd, ...args], {
+async function git(cwd: string, args: string[], { signal, maxBuffer = GIT_STATUS_MAX_BUFFER }: { signal?: AbortSignal; maxBuffer?: number } = {}): Promise<string> {
+  const pending = execFileAsync("git", ["--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", cwd, ...args], {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
+    signal,
     env: projectGitEnvironment(),
   });
-  return stdout;
+  // execFile can reject on abort before the process has actually exited.
+  const closed = new Promise<void>((resolve) => pending.child.once("close", () => resolve()));
+  try {
+    return (await pending).stdout;
+  } finally {
+    await closed;
+  }
 }
 
-async function findRepositoryRoot(cwd: string): Promise<string | null> {
+async function findRepositoryRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    return (await git(cwd, ["rev-parse", "--show-toplevel"])).replace(/\r?\n$/, "") || null;
+    return (await git(cwd, ["rev-parse", "--show-toplevel"], { signal })).replace(/\r?\n$/, "") || null;
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }
@@ -88,7 +96,7 @@ function toGitPath(filePath: string): string {
   return filePath.split(path.sep).join("/");
 }
 
-async function readStatusEntries(repositoryRoot: string, pathspec?: string): Promise<GitPorcelainEntry[]> {
+async function readStatusEntries(repositoryRoot: string, pathspec?: string, signal?: AbortSignal): Promise<GitPorcelainEntry[]> {
   const args = [
     "status",
     "--porcelain=v1",
@@ -96,14 +104,14 @@ async function readStatusEntries(repositoryRoot: string, pathspec?: string): Pro
     "--untracked-files=all",
   ];
   if (pathspec) args.push("--", pathspec);
-  const output = await git(repositoryRoot, args);
+  const output = await git(repositoryRoot, args, { signal });
   return parseGitPorcelainV1(output);
 }
 
 type LineStats = { additions: number; deletions: number; paired?: boolean };
 
 /** Tracked +/− per repo-relative path (a numstat-paired rename counts on its new path only, `paired`). */
-async function readTrackedLineStats(repositoryRoot: string, cwd: string): Promise<Map<string, LineStats>> {
+async function readTrackedLineStats(repositoryRoot: string, cwd: string, signal: AbortSignal): Promise<Map<string, LineStats>> {
   const relativeCwd = toGitPath(path.relative(repositoryRoot, cwd));
   const pathspec = relativeCwd || ".";
   const stats = new Map<string, LineStats>();
@@ -117,7 +125,7 @@ async function readTrackedLineStats(repositoryRoot: string, cwd: string): Promis
       "HEAD",
       "--",
       pathspec,
-    ]);
+    ], { signal });
     // `-z`: "add\tdel\tpath\0", or "add\tdel\t\0old\0new\0" for a rename.
     const fields = output.split("\0");
     for (let i = 0; i < fields.length; i++) {
@@ -135,6 +143,7 @@ async function readTrackedLineStats(repositoryRoot: string, cwd: string): Promis
       stats.set(gitPath, { additions: Number(added) || 0, deletions: Number(deleted) || 0, ...(paired && { paired }) });
     }
   } catch {
+    signal.throwIfAborted();
     // No HEAD yet, or git failed: no line counts.
   }
   return stats;
@@ -184,13 +193,57 @@ async function countUntrackedLines(files: GitFileStatus[], signal?: AbortSignal)
   signal?.throwIfAborted();
 }
 
+type Waiter = ReturnType<typeof Promise.withResolvers<GitStatusResponse>>;
+class StatusRound {
+  controller = new AbortController();
+  waiters = new Set<Waiter>();
+  next?: StatusRound;
+}
+const running = new Map<string, StatusRound>();
+
+async function runRounds(key: string, cwd: string, lines: boolean, round: StatusRound) {
+  for (;;) {
+    running.set(key, round);
+    try {
+      const status = await scanGitStatus(cwd, round.controller.signal, lines);
+      for (const waiter of round.waiters) waiter.resolve(status);
+    } catch (error) {
+      for (const waiter of round.waiters) waiter.reject(error);
+    }
+    if (!round.next?.waiters.size) break;
+    round = round.next;
+  }
+  running.delete(key);
+}
+
 /**
  * `lines: false` skips the +/− line counts (numstat, untracked file reads) for a file count only;
  * otherwise each file carries its own uncommitted `additions`/`deletions` and the totals add them up.
  */
 export async function getGitStatus(cwd: string, signal?: AbortSignal, { lines = true }: { lines?: boolean } = {}): Promise<GitStatusResponse> {
   signal?.throwIfAborted();
-  const repositoryRoot = await findRepositoryRoot(cwd);
+  cwd = path.resolve(cwd);
+  const key = JSON.stringify([cwd, lines]);
+  const active = running.get(key);
+  const round = active ? (active.next ??= new StatusRound()) : new StatusRound();
+  const waiter = Promise.withResolvers<GitStatusResponse>();
+  round.waiters.add(waiter);
+  const abort = () => {
+    round.waiters.delete(waiter);
+    waiter.reject(signal!.reason);
+    if (!round.waiters.size && running.get(key) === round) round.controller.abort();
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  if (!active) void runRounds(key, cwd, lines, round);
+  try {
+    return await waiter.promise;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+async function scanGitStatus(cwd: string, signal: AbortSignal, lines: boolean): Promise<GitStatusResponse> {
+  const repositoryRoot = await findRepositoryRoot(cwd, signal);
   if (!repositoryRoot) {
     return {
       isGitRepository: false,
@@ -205,10 +258,14 @@ export async function getGitStatus(cwd: string, signal?: AbortSignal, { lines = 
   const [realRoot, realCwd] = await Promise.all([repositoryRoot, cwd].map(async (p) =>
     fs.promises.realpath(p).catch(() => path.resolve(p))));
   signal?.throwIfAborted();
-  const [entries, trackedLineStats] = await Promise.all([
-    readStatusEntries(repositoryRoot),
-    lines ? readTrackedLineStats(realRoot, realCwd) : null,
+  const [status, stats] = await Promise.allSettled([
+    readStatusEntries(repositoryRoot, undefined, signal),
+    lines ? readTrackedLineStats(realRoot, realCwd, signal) : null,
   ]);
+  if (status.status === "rejected") throw status.reason;
+  if (stats.status === "rejected") throw stats.reason;
+  const entries = status.value;
+  const trackedLineStats = stats.value;
   const lineStatsByPath = new Map<string, LineStats>();
   for (const [gitPath, stats] of trackedLineStats ?? []) {
     const filePath = mapCwdGitPath(cwd, realCwd, realRoot, gitPath);
@@ -326,7 +383,7 @@ async function createTrackedFilePatch(
       "HEAD",
       "--",
       ...paths,
-    ], TEXT_PREVIEW_MAX_BYTES * 4);
+    ], { maxBuffer: TEXT_PREVIEW_MAX_BYTES * 4 });
   } catch {
     return null;
   }

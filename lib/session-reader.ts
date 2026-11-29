@@ -586,16 +586,15 @@ function sessionFileFingerprint(filePath: string): { key: string; size: number }
  * A parsed session for READ-ONLY use (detail, context, outline, entry lookups).
  * Opening a large session parses the whole JSONL synchronously (~100 ms for 40 MB),
  * and one page open fetches detail, outline and every deferred image separately.
- * The parse is reused while the file's size/mtime/inode hold; it is cached only
+ * The parse is reused while the file's size/mtime/ctime/inode hold; it is cached only
  * when the file did not change during the parse (an append or an SDK migration
- * rewrite in between is re-read next time). `fresh` skips a cached parse (a
- * forced external-write read). Never append through the result.
+ * rewrite in between is re-read next time). Never append through the result.
  */
-export function openSessionForRead(filePath: string, options: { fresh?: boolean } = {}): SessionManager {
+export function openSessionForRead(filePath: string): SessionManager {
   const cache = globalThis.__piSessionReadCache ??= new Map();
   const before = sessionFileFingerprint(filePath);
   const hit = cache.get(filePath);
-  if (hit && before && hit.fingerprint === before.key && !options.fresh) {
+  if (hit && before && hit.fingerprint === before.key) {
     cache.delete(filePath);
     cache.set(filePath, hit);
     return hit.manager;
@@ -614,6 +613,15 @@ export function openSessionForRead(filePath: string, options: { fresh?: boolean 
     }
   }
   return manager;
+}
+
+/** Remove before handing a mutable manager to RPC, even if its fingerprint is stale. */
+export function takeCachedSessionForRpc(filePath: string): SessionManager | undefined {
+  const cache = globalThis.__piSessionReadCache;
+  const hit = cache?.get(filePath);
+  if (!cache || !hit) return undefined;
+  cache.delete(filePath);
+  return sessionFileFingerprint(filePath)?.key === hit.fingerprint ? hit.manager : undefined;
 }
 
 /** null means no such session; undefined means the session lacks this entry. */

@@ -1,5 +1,4 @@
 import { stat, readFile } from "fs/promises";
-import { computeSessionStats } from "./session-stats";
 import { listAllSessions } from "./session-reader";
 import type { SessionEntry } from "./types";
 
@@ -27,15 +26,27 @@ async function fileUsage(path: string): Promise<CachedFileUsage> {
   const cache = (globalThis.__piSubagentUsageCache ??= new Map());
   const cached = cache.get(path);
   if (cached && cached.size === size && cached.mtimeMs === mtimeMs) return cached;
-  const entries = (await readFile(path, "utf8")).split("\n").flatMap((line) => {
+  let tokens = 0, cost = 0;
+  for (const line of (await readFile(path, "utf8")).split("\n")) {
+    if (!line.includes('"usage"')) continue;
+    let entry: SessionEntry;
     try {
-      return [JSON.parse(line) as SessionEntry];
+      entry = JSON.parse(line);
     } catch {
-      return [];
+      continue;
     }
-  });
-  const stats = computeSessionStats(entries);
-  const usage = { size, mtimeMs, tokens: stats.tokens.total, cost: stats.cost };
+    let usage;
+    if (entry.type === "message") {
+      if (entry.message?.role !== "assistant" && entry.message?.role !== "toolResult") continue;
+      usage = entry.message.usage;
+    } else if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
+      usage = entry.usage;
+    }
+    if (!usage) continue;
+    tokens += (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+    cost += usage.cost?.total ?? 0;
+  }
+  const usage = { size, mtimeMs, tokens, cost };
   cache.set(path, usage);
   return usage;
 }
@@ -49,9 +60,16 @@ export async function getSubagentUsage(parentSessionId: string): Promise<Subagen
   const children = (await listAllSessions()).filter((session) => (
     session.relation?.kind === "subagent" && session.relation.parentSessionId === parentSessionId
   ));
-  const usages = await Promise.all(children.map((child) => (
-    child.path ? fileUsage(child.path).catch(() => null) : null // removed concurrently or not yet persisted
-  )));
+  const usages: (CachedFileUsage | null)[] = [];
+  let next = 0;
+  async function worker() {
+    while (next < children.length) {
+      const i = next++;
+      const path = children[i].path;
+      if (path) usages[i] = await fileUsage(path).catch(() => null); // removed concurrently or not yet persisted
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, children.length) }, worker));
   return {
     count: children.length,
     tokens: usages.reduce((sum, usage) => sum + (usage?.tokens ?? 0), 0),

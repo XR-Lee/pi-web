@@ -12,6 +12,7 @@ export interface ChatDraft {
 }
 
 const drafts = new Map<string, ChatDraft>();
+const imageWrites = new Map<string, { images: ChatDraftImage[]; ok: boolean }>();
 const editTargets = new Map<string, string>();
 const issuedCommands = new Map<string, { key: string; text: string }>();
 const STORAGE_PREFIX = "pi-chat-draft:";
@@ -30,12 +31,17 @@ function getStorage(): Storage | null {
 
 function readStoredDraft(key: string): ChatDraft | null {
   try {
-    const raw = getStorage()?.getItem(storageKey(key));
+    const storage = getStorage();
+    const name = storageKey(key);
+    const raw = storage?.getItem(name);
     if (!raw) return null;
     const draft = JSON.parse(raw) as ChatDraft;
+    const split = !Object.hasOwn(draft, "images");
+    if (split) draft.images = JSON.parse(storage?.getItem(`${name}:images`) ?? "[]");
     if (typeof draft.value !== "string" || !Array.isArray(draft.images)) return null;
     if (!draft.images.every((image) => typeof image?.data === "string" && typeof image?.mimeType === "string")) return null;
-    return cloneDraft(draft);
+    if (split) imageWrites.set(key, { images: draft.images, ok: true });
+    return draft;
   } catch {
     return null;
   }
@@ -71,18 +77,40 @@ export function setDraft(key: string, draft: ChatDraft): boolean {
   }
   const storage = getStorage();
   if (!storage) return false;
+  const previous = imageWrites.get(key);
+  let name: string;
   try {
-    storage.setItem(storageKey(key), JSON.stringify(stored));
-    return true;
+    name = storageKey(key);
+    storage.setItem(name, JSON.stringify({ value: stored.value }));
   } catch {
-    storage.removeItem(storageKey(key));
+    removeStoredDraft(key);
+    if (previous && !previous.ok) imageWrites.set(key, previous);
     return false;
   }
+  const images = stored.images;
+  if (previous && previous.images.length === images.length && images.every((img, i) =>
+    img.data === previous.images[i].data && img.mimeType === previous.images[i].mimeType
+  )) return previous.ok;
+
+  let ok = true;
+  try {
+    if (images.length) storage.setItem(`${name}:images`, JSON.stringify(images));
+    else storage.removeItem(`${name}:images`);
+  } catch {
+    storage.removeItem(`${name}:images`);
+    ok = false;
+  }
+  imageWrites.set(key, { images, ok });
+  return ok;
 }
 
 function removeStoredDraft(key: string): void {
+  imageWrites.delete(key);
   try {
-    getStorage()?.removeItem(storageKey(key));
+    const name = storageKey(key);
+    const storage = getStorage();
+    storage?.removeItem(name);
+    storage?.removeItem(`${name}:images`);
   } catch {
     // Browser storage is optional.
   }
@@ -129,6 +157,7 @@ export function discardSessionDraft(key: string): void {
 
 export function clearAllDrafts(): void {
   drafts.clear();
+  imageWrites.clear();
   editTargets.clear();
   issuedCommands.clear();
   try {

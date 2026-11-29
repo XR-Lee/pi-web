@@ -322,6 +322,7 @@ test("highlighted and bounded diff gutters stay pinned with matching line boxes"
   assert.match(source, /overflow: "visible"/, "the viewer, not the pre, must own scrolling");
 
   const diffView = file.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "DiffView").getText(file);
+  let pageState;
   const render = (rowCount, props = {}) => evaluate(`${declarations}\nreturn (${diffView})({ patch: "", split: false, ...props });`, {
     props,
     TextEncoder,
@@ -329,11 +330,24 @@ test("highlighted and bounded diff gutters stay pinned with matching line boxes"
     React,
     useMemo: (fn) => fn(),
     useI18n: () => ({ t: (key) => key }),
+    useState: (init) => [pageState ??= init, (next) => { pageState = next; }],
     diffMetadataLines: () => [],
     useLayoutEffect: () => {},
     useRef: () => ({ current: null }),
     parseUnifiedPatch: () => [{ rows: Array.from({ length: rowCount }, () => ({ type: "line", left: { type: "empty", text: "", lineNo: null }, right: { type: "added", text: "wide line", lineNo: 1 } })) }],
   });
+  assert.equal(render(800).props.children[1].length, 800);
+  assert.equal(render(800).props.children[2], false);
+  for (const split of [false, true]) {
+    pageState = undefined;
+    for (const [expected, action] of [[400, "diff.showMore"], [800, "diff.showAll"], [1201, null]]) {
+      const [, rows, footer] = render(1201, { split }).props.children;
+      assert.equal(rows.length, expected);
+      if (action) footer.props.children.find((child) => child?.props?.children === action).props.onClick();
+      else assert.equal(footer, false);
+    }
+    assert.equal(render(1201, { split, patch: "next" }).props.children[1].length, 400);
+  }
   const lineContent = (props, count = 1) => render(count, props).props.children[1][0].props.children[3].props.children;
   const highlightProps = { language: "typescript", prismReady: true, isDark: true, wrapLines: true };
   const wide = render(1, { ...highlightProps, split: true, wrapLines: false });

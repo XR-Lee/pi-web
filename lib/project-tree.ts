@@ -1,5 +1,4 @@
 import type { BranchPreview } from "@/lib/types";
-import { projectMessageForBrowser } from "./normalize";
 import { stripAnsi } from "./ansi";
 import { truncateText } from "./truncate-text";
 
@@ -10,12 +9,13 @@ const MAX_BRANCH_PREVIEW_LENGTH = 40;
 type ProjectableEntry = {
   id: string;
   type: string;
+  timestamp: string;
   message?: unknown;
 };
 
-type ProjectableTreeNode<T> = {
+type ProjectableTreeNode = {
   entry: ProjectableEntry;
-  children: T[];
+  children: ProjectableTreeNode[];
   compressedEntryIds?: string[];
   branchPreview?: BranchPreview;
   userTurns?: number;
@@ -85,12 +85,12 @@ function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
  * without recursive traversal. Contracted entry IDs are attached to the next
  * visible node so the UI can still recognize an active leaf inside the chain.
  */
-export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
-  nodes: T[]
-): T[] {
-  const keep = new Set<T>();
+export function projectTreeForResponse(
+  nodes: ProjectableTreeNode[]
+): ProjectableTreeNode[] {
+  const keep = new Set<ProjectableTreeNode>();
   const roots = new Set(nodes);
-  const seen = new Set<T>();
+  const seen = new Set<ProjectableTreeNode>();
   const stack = [...nodes];
 
   while (stack.length > 0) {
@@ -110,13 +110,11 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
     }
   }
 
-  const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview, compressedUserTurns = 0): T => {
-    const message = node.entry.type === "message"
-      ? projectMessageForBrowser(node.entry.message)
-      : node.entry.message;
+  const cloneNode = (node: ProjectableTreeNode, compressedEntryIds?: string[], branchPreview?: BranchPreview, compressedUserTurns = 0): ProjectableTreeNode => {
+    const { id, type, timestamp, message } = node.entry;
     return {
       ...node,
-      entry: message === node.entry.message ? node.entry : { ...node.entry, message },
+      entry: { id, type, timestamp, ...(type === "message" && isRecord(message) ? { message: { role: message.role } } : {}) },
       children: [],
       userTurns: compressedUserTurns + (isUserEntry(node.entry) ? 1 : 0),
       ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
@@ -130,14 +128,14 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
     depth: 1,
   }));
 
-  const appendFlattenedKeptDescendants = (source: T, projectedParent: T) => {
+  const appendFlattenedKeptDescendants = (source: ProjectableTreeNode, projectedParent: ProjectableTreeNode) => {
     const pending = [{
       node: source,
       compressedEntryIds: [] as string[],
       branchPreview: undefined as BranchPreview | undefined,
       compressedUserTurns: 0,
     }];
-    const flattenedSeen = new Set<T>();
+    const flattenedSeen = new Set<ProjectableTreeNode>();
 
     while (pending.length > 0) {
       const { node, compressedEntryIds, branchPreview, compressedUserTurns } = pending.pop()!;

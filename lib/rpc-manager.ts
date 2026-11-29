@@ -24,7 +24,7 @@ import {
   createProjectCommandPowerShellExtension,
   preferUserShellExtensions,
 } from "./project-command-env";
-import { cacheSessionPath, getLatestModelChange, invalidateSessionListCache, invalidateSessionPathCache, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, getLatestModelChange, invalidateSessionListCache, invalidateSessionPathCache, resolveSessionPath, takeCachedSessionForRpc } from "./session-reader";
 import { forkLeafWithSettings, forkSessionBefore, forkSessionBranch, getForkLeafId, writeSessionCopy } from "./session-fork";
 import { getSessionFirstMessagePreview } from "./session-display-title";
 import { computeSessionStats } from "./session-stats";
@@ -2978,7 +2978,8 @@ export async function startRpcSession(
   let sessionManager: SessionManager;
   if (sessionFile) {
     assertSessionFileExists(sessionId, sessionFile);
-    sessionManager = SessionManager.open(sessionFile, undefined, cwdOverride);
+    sessionManager = (cwdOverride === undefined ? takeCachedSessionForRpc(sessionFile) : undefined)
+      ?? SessionManager.open(sessionFile, undefined, cwdOverride);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, undefined);

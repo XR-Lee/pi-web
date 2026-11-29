@@ -70,8 +70,8 @@ test("polls send known read versions and retain omitted reads while adopting upd
   const initialReads = { root: 200 };
   let marks = new Map([["root", 100]]);
   const responses = [
-    { readAtVersion: "v1" },
-    { readAtVersion: "v2", readAt: { root: 250 } },
+    { readAtVersion: "v1", completedAtVersion: 1 },
+    { readAtVersion: "v2", readAt: { root: 250 }, completedAtVersion: 2, completedAt: {} },
     { readAtVersion: "v2" },
     { readAtVersion: "v3", readAt: {} },
   ];
@@ -79,7 +79,7 @@ test("polls send known read versions and retain omitted reads while adopting upd
     AbortController, Set, Map, Math, JSON, URLSearchParams,
     performance: { now: () => 10 }, document: { visibilityState: "visible", hasFocus: () => true, addEventListener() {}, removeEventListener() {} },
     hasRecentAttention: () => true, lastInputAtRef: { current: 1 }, visibleReadIdsRef: { current: [] }, manualReadIdsRef: { current: new Map() },
-    readSnapshotRef: { current: { serverNow: 200, receivedAt: 0, readAtVersion: "v1", readAt: initialReads, completedAt: {}, pendingIds: new Set() } },
+    readSnapshotRef: { current: { serverNow: 200, receivedAt: 0, readAtVersion: "v1", readAt: initialReads, completedAt: { root: 190 }, completedAtVersion: 1, pendingIds: new Set() } },
     runningPollAuthoritativeRef: { current: false }, currentSuppressedCompletionSessionIdsRef: { current: new Set() }, sessionListVersionRef: { current: 1 },
     RUNNING_SESSIONS_POLL_MS: 2500, HIDDEN_RUNNING_SESSIONS_POLL_MS: 30000,
     setTimeout: (fn) => { timers.push(fn); return 1; }, clearTimeout() {}, loadSessions() {},
@@ -94,16 +94,21 @@ test("polls send known read versions and retain omitted reads while adopting upd
   const cleanup = execute(effect.arguments[0].getText(ast), scope)();
   await setImmediate();
   assert.equal(new URL(requests[0].url, "http://localhost").searchParams.get("readAtVersion"), "v1");
+  assert.equal(new URL(requests[0].url, "http://localhost").searchParams.get("completedAtVersion"), "1");
+  assert.equal(scope.readSnapshotRef.current.completedAt.root, 190);
   assert.equal(scope.readSnapshotRef.current.readAt, initialReads);
   assert.equal(marks.size, 0, "omission must still clear stale local markers using the known reads");
   scope.visibleReadIdsRef.current = ["root"];
   timers.shift()(); await setImmediate();
   assert.equal(requests[1].body.readAtVersion, "v1");
+  assert.equal(requests[1].body.completedAtVersion, 1);
+  assert.deepEqual(Object.keys(scope.readSnapshotRef.current.completedAt), []);
   assert.equal(scope.readSnapshotRef.current.readAt.root, 250);
   scope.visibleReadIdsRef.current = [];
   timers.shift()(); await setImmediate();
   assert.equal(new URL(requests[2].url, "http://localhost").searchParams.get("readAtVersion"), "v2");
   assert.equal(scope.readSnapshotRef.current.readAt.root, 250);
+  assert.equal(new URL(requests[2].url, "http://localhost").searchParams.get("completedAtVersion"), "2");
   marks.set("root", 300);
   timers.shift()(); await setImmediate();
   assert.deepEqual(Object.keys(scope.readSnapshotRef.current.readAt), []);

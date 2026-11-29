@@ -125,16 +125,36 @@ export function filterFileEntries(
   const lowerQuery = query.toLowerCase();
   if (!lowerQuery) return entries.slice(0, limit);
 
-  const scored: Array<{ entry: FileIndexEntry; score: number }> = [];
-  for (const entry of entries) {
+  type Hit = { entry: FileIndexEntry; score: number; depth: number; index: number };
+  const compare = (a: Hit, b: Hit) => b.score - a.score || a.depth - b.depth
+    || a.entry.path.localeCompare(b.entry.path) || a.index - b.index;
+  limit = Math.trunc(limit);
+  if (!limit) return [];
+  // Negative slice limits are relative to the final number of hits.
+  const bounded = limit > 0 && limit < entries.length;
+  const hits: Hit[] = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
     const score = scoreEntry(entry, lowerQuery);
-    if (score > 0) scored.push({ entry, score });
+    if (!score) continue;
+    const hit = { entry, score, depth: pathDepth(entry.path), index };
+    if (!bounded || hits.length < limit) {
+      hits.push(hit);
+      // Worst-first order is a valid max-heap: its root is the cutoff.
+      if (bounded && hits.length === limit) hits.sort((a, b) => compare(b, a));
+      continue;
+    }
+    if (compare(hit, hits[0]) >= 0) continue;
+    let i = 0;
+    for (let child = 1; child < limit; child = 2 * i + 1) {
+      if (child + 1 < limit && compare(hits[child + 1], hits[child]) > 0) child++;
+      if (compare(hit, hits[child]) >= 0) break;
+      hits[i] = hits[child];
+      i = child;
+    }
+    hits[i] = hit;
   }
-  scored.sort((a, b) =>
-    b.score - a.score
-    || pathDepth(a.entry.path) - pathDepth(b.entry.path)
-    || a.entry.path.localeCompare(b.entry.path));
-  return scored.slice(0, limit).map((s) => s.entry);
+  return hits.sort(compare).slice(0, limit).map((hit) => hit.entry);
 }
 
 export interface AtInsertion {

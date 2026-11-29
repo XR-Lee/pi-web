@@ -30,6 +30,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(await getGitStatus(cwd, request.signal, { lines: request.nextUrl.searchParams.get("lines") !== "0" }));
   } catch (error) {
+    if (request.signal.aborted) return new NextResponse(null, { status: 499 });
     return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }
 }

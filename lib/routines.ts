@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -349,6 +349,8 @@ export interface RoutineStoreOptions {
   isPidAlive?: (pid: number | undefined) => boolean;
 }
 
+let listCache: { path: string; fingerprint: string; state: RoutinesFile } | undefined;
+
 export class RoutineStore {
   readonly path: string;
   private readonly isAlive: (pid: number | undefined) => boolean;
@@ -360,7 +362,13 @@ export class RoutineStore {
 
   /** Read-only snapshot; orphaned runs are shown as failed without a write. */
   list(): Routine[] {
-    const state = migrate(loadFile(this.path));
+    const stat = statSync(this.path, { throwIfNoEntry: false });
+    if (!stat) return [];
+    const fingerprint = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(":");
+    if (listCache?.path !== this.path || listCache.fingerprint !== fingerprint) {
+      listCache = { path: this.path, fingerprint, state: migrate(loadFile(this.path)) };
+    }
+    const state = structuredClone(listCache.state);
     settleOrphans(state, this.isAlive);
     return state.routines;
   }

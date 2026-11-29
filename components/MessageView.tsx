@@ -1708,29 +1708,53 @@ function SplitPatchView({ text, hideLineNumbers }: { text: string; hideLineNumbe
  * is parsed into the shared model and rendered by the same view as `edit`.
  */
 function ApplyPatchView({ patch }: { patch: string }) {
-  const files = useMemo(() => parseApplyPatch(patch), [patch]);
+  const files = useMemo(() => parseApplyPatch(patch)?.map((file) => ({
+    // Each side names a file that actually exists in that state: an add has no
+    // before, a delete has no after, and a move renames the same content.
+    oldPath: file.operation === "add" ? undefined : file.path,
+    newPath: file.operation === "delete" ? undefined : (file.moveTo ?? file.path),
+    rows: file.rows,
+  })), [patch]);
   if (!files) return <PatchTextView text={patch} />;
-  return (
-    <SplitDiffFiles
-      files={files.map((file) => ({
-        // Each side names a file that actually exists in that state: an add has no
-        // before, a delete has no after, and a move renames the same content.
-        oldPath: file.operation === "add" ? undefined : file.path,
-        newPath: file.operation === "delete" ? undefined : (file.moveTo ?? file.path),
-        rows: file.rows,
-      }))}
-    />
+  return <SplitDiffFiles files={files} />;
+}
+
+function useDiffPage(content: unknown, total: number) {
+  const { t } = useI18n();
+  const [page, setPage] = useState({ content, limit: 400 });
+  if (page.content !== content) setPage({ content, limit: 400 });
+  const shown = total > 800 ? Math.min(page.content === content ? page.limit : 400, total) : total;
+  const setLimit = (limit: number) => setPage({ content, limit });
+  const controls = shown < total && (
+    <div style={{ fontFamily: "var(--font-ui)", padding: "4px 8px" }}>
+      <span>{t("diff.linesShown", { shown, total })}</span>{" "}
+      <button type="button" className="file-viewer-mode-button" onClick={() => setLimit(shown + 400)}>{t("diff.showMore")}</button>
+      <button type="button" className="file-viewer-mode-button" onClick={() => setLimit(total)}>{t("diff.showAll")}</button>
+    </div>
   );
+  return { shown, controls };
 }
 
 export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFile[]; hideLineNumbers?: boolean }) {
   const { t } = useI18n();
   const mobile = useIsMobile();
   const showFileHeaders = files.length > 1;
+  const layouts = useMemo(() => files.map((file) => (mobile ? unifiedDiffRows(file.rows) : file.rows)
+    .filter((row) => row.type !== "hunk" || row.skippedLines !== undefined)), [files, mobile]);
+  const total = layouts.reduce((n, rows) => n + rows.length, 0);
+  const { shown, controls } = useDiffPage(files, total);
+  const visibleFiles = [];
+  let remaining = shown;
+  for (const [i, rows] of layouts.entries()) {
+    if (shown < total && remaining === 0) break;
+    const visible = remaining < rows.length ? rows.slice(0, remaining) : rows;
+    visibleFiles.push({ file: files[i], rows: visible });
+    remaining -= visible.length;
+  }
 
   return (
     <div style={{ maxHeight: 560, overflowY: "auto", overflowX: "hidden", background: "var(--bg)" }}>
-      {files.map((file, fileIndex) => (
+      {visibleFiles.map(({ file, rows }, fileIndex) => (
         <div
           key={fileIndex}
           style={{
@@ -1762,7 +1786,7 @@ export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFil
           )}
 
           <div data-chat-diff-layout={mobile ? "unified" : "split"} style={{ display: "grid", gridTemplateColumns: mobile ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)" }}>
-            {(mobile ? unifiedDiffRows(file.rows) : file.rows).map((row, rowIndex) => {
+            {rows.map((row, rowIndex) => {
               if (row.type === "hunk") {
                 return row.skippedLines === undefined ? null : (
                   <div key={rowIndex} style={{ gridColumn: "1 / -1", padding: "3px 10px", fontFamily: "var(--font-ui)", color: "var(--text-dim)", background: "var(--bg-panel)" }}>
@@ -1782,6 +1806,7 @@ export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFil
           </div>
         </div>
       ))}
+      {controls}
     </div>
   );
 }
@@ -1869,11 +1894,12 @@ function SplitDiffCellView({ cell, side, hideLineNumbers }: { cell: SplitDiffCel
 }
 
 function PatchTextView({ text }: { text: string }) {
-  const lines = text.split(/\r?\n/);
+  const lines = useMemo(() => text.split(/\r?\n/), [text]);
+  const { shown, controls } = useDiffPage(text, lines.length);
 
   return (
     <div style={{ maxHeight: 520, overflowY: "auto", overflowX: "hidden", fontFamily: "var(--font-mono)", fontSize: "calc(12px + var(--chat-font-size-offset, 0px))", lineHeight: 1.55, minWidth: 0 }}>
-      {lines.map((line, i) => {
+      {lines.slice(0, shown).map((line, i) => {
         const kind =
           line.startsWith("@@") ? "hunk" :
           line.startsWith("+") && !line.startsWith("+++") ? "added" :
@@ -1925,6 +1951,7 @@ function PatchTextView({ text }: { text: string }) {
           </div>
         );
       })}
+      {controls}
     </div>
   );
 }
