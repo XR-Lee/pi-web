@@ -633,7 +633,7 @@ test("reconnects active shell output to its streaming tool call", () => {
     source.indexOf('case "queue_update"'),
   );
 
-  assert.match(updateSource, /name === "bash" \|\| name === "powershell"/);
+  assert.match(updateSource, /toolPresentation\(name\)\.as === "bash" \|\| name === "powershell" \|\| name === "Agent"/);
   assert.match(updateSource, /setActiveToolResults/);
   assert.match(endSource, /setActiveToolResults[\s\S]*next\.delete\(id\)/);
   assert.match(chatWindowSource, /const map = new Map\(activeToolResults\)/);

@@ -39,6 +39,7 @@ import {
 } from "@/lib/chat-lazy-load";
 import { mergeLoadedHistory } from "@/lib/chat-history-merge";
 import { isHiddenCustomMessage } from "@/lib/message-display";
+import { toolPresentation } from "@/lib/tool-names";
 import { carryMessageKeys, messageRenderKeys } from "@/lib/message-keys";
 import {
   INITIAL_STREAMING_STATE,
@@ -1955,7 +1956,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const name = event.toolName as string;
         const partialResult = event.partialResult as Partial<ToolResultMessage> | undefined;
         const content = partialResult?.content;
-        if ((name === "bash" || name === "powershell" || name === "Agent") && Array.isArray(content)) {
+        if ((toolPresentation(name).as === "bash" || name === "powershell" || name === "Agent") && Array.isArray(content)) {
           setActiveToolResults((prev) => {
             const next = new Map(prev);
             next.set(id, {
