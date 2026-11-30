@@ -355,7 +355,7 @@ function CodeWrapButton() {
   return (
     <button
       type="button"
-      className={wrap ? "markdown-code-action is-active" : "markdown-code-action"}
+      className="markdown-code-action"
       aria-pressed={wrap}
       title={label}
       aria-label={t("chat.wordWrap")}

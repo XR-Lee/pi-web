@@ -2740,25 +2740,43 @@ pre, code {
   border-radius: 0;
   /* The header row's fill over the page color: opaque, so text scrolled under it never shows through. */
   background: linear-gradient(var(--table-copy-fill), var(--table-copy-fill)) var(--bg);
-  --table-copy-fill: color-mix(in srgb, var(--bg-subtle) 85%, var(--bg));
-  color: var(--text-muted);
+  --table-copy-fill: color-mix(in srgb, var(--bg-subtle) 50%, var(--bg));
+  color: var(--text-dim);
   cursor: pointer;
   transition: color var(--motion-fast), opacity var(--motion-fast);
 }
 .markdown-table-copy:last-child {
   border-radius: 0 calc(var(--ui-radius-md) - 1px) 0 0;
 }
+/* Hover and pressed tint a small inner block (like code block actions), not the whole cell. */
+.markdown-table-copy {
+  position: relative;
+  isolation: isolate;
+}
+.markdown-table-copy::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  z-index: -1;
+  border-radius: var(--ui-radius-sm);
+  transition: background var(--motion-fast);
+}
 .markdown-table-copy:hover,
 .markdown-table-copy:focus-visible {
   color: var(--text);
-  --table-copy-fill: var(--bg-hover);
+}
+.markdown-table-copy:hover::before,
+.markdown-table-copy:focus-visible::before {
+  background: var(--bg-hover);
 }
 /* Room for the chips, so they never sit on the last heading of a table that fits. */
 .markdown-table-block th:last-child {
   padding-right: 86px;
 }
-.markdown-table-copy[aria-pressed="true"] {
-  color: var(--accent);
+/* A layout toggle shows its state in the content itself; pressed only lifts the icon, no fill. */
+.markdown-table-copy[aria-pressed="true"],
+.markdown-code-action[aria-pressed="true"] {
+  color: var(--text);
 }
 @media (hover: hover) and (pointer: fine) {
   .markdown-table-copy {
@@ -2781,12 +2799,11 @@ pre, code {
 }
 .markdown-body tr:last-child td { border-bottom: 0; }
 .markdown-body th {
-  background: color-mix(in srgb, var(--bg-subtle) 85%, var(--bg));
+  background: color-mix(in srgb, var(--bg-subtle) 50%, var(--bg));
   color: var(--text);
   font-weight: 600;
   border-bottom: 1px solid var(--border);
 }
-.markdown-body tbody tr:nth-child(even) td { background: var(--bg-subtle); }
 .markdown-body tbody tr:hover td {
   background: color-mix(in srgb, var(--bg-hover) 45%, transparent);
 }
@@ -3603,8 +3620,7 @@ button.question-card-option:not(:disabled):hover {
   font-family: var(--font-ui);
   padding: 3px 10px;
   min-height: 24px;
-  background: color-mix(in srgb, var(--bg-subtle) 60%, var(--bg));
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+  /* No strip or rule: the header shares the block's tint, the frame alone sets the block apart. */
   color: var(--text-dim);
   font-size: 11px;
   display: flex;
@@ -3648,8 +3664,8 @@ button.question-card-option:not(:disabled):hover {
   opacity: 0.5;
 }
 .markdown-code-action.is-active {
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent);
+  background: var(--bg-selected);
+  color: var(--text);
   opacity: 1;
 }
 
