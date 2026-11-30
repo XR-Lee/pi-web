@@ -290,6 +290,16 @@ export async function getSubagentResult(
   return { text: subagentFinalText(run), details: subagentToolDetails(run) };
 }
 
+export async function steerSubagent(
+  runtime: Pick<SubagentExtensionRuntime, "steer">,
+  parentSessionId: string,
+  sessionId: string,
+  message: string,
+): Promise<{ text: string }> {
+  await runtime.steer(parentSessionId, sessionId, message);
+  return { text: `Steering message sent to ${sessionId}.` };
+}
+
 export async function abortSubagent(
   runtime: Pick<SubagentExtensionRuntime, "abort" | "consume">,
   parentSessionId: string,
@@ -477,9 +487,8 @@ export function createSubagentExtension(
           message: Type.String({ description: "Instruction to inject after the current tool execution." }),
         }),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          await runtime.steer(parentSessionId, params.agent_id, params.message);
-          return { content: [{ type: "text", text: `Steering message sent to ${params.agent_id}.` }], details: undefined };
+          const { text } = await steerSubagent(runtime, ctx.sessionManager.getSessionId(), params.agent_id, params.message);
+          return { content: [{ type: "text", text }], details: undefined };
         },
       }));
 

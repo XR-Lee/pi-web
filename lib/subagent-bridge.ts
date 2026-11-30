@@ -6,6 +6,7 @@ import { sideChatParentId } from "./side-chat";
 import {
   abortSubagent,
   getSubagentResult,
+  steerSubagent,
   subagentBackgroundStartedText,
   subagentFinalText,
   subagentModelChoices,
@@ -68,14 +69,25 @@ export interface SubagentBridgeV1 {
   wait(sessionId: string): Promise<SubagentBridgeRun & { text: string }>;
 }
 
+export interface SubagentBridgeV2Start extends SubagentBridgeStart {
+  inputFiles?: string[];
+  isolation?: "worktree";
+}
+
+export interface SubagentBridgeV2Resume extends SubagentBridgeResume {
+  description?: string;
+}
+
 export interface SubagentBridgeV2 {
   version: 2;
   available(parentSessionId: string): { profiles: SubagentBridgeProfile[]; models: string[] } | null;
   /** Background run (parent Stop does not cancel it); its result joins the parent's wave and is delivered as a pi-web:subagent-notification. */
-  start(request: SubagentBridgeStart): Promise<SubagentBridgeRun & { text: string }>;
-  resume(request: SubagentBridgeResume): Promise<SubagentBridgeRun & { text: string }>;
+  start(request: SubagentBridgeV2Start): Promise<SubagentBridgeRun & { text: string }>;
+  resume(request: SubagentBridgeV2Resume): Promise<SubagentBridgeRun & { text: string }>;
   /** get_subagent_result for this parent (ownership checked); text is what that tool returns. */
   result(request: { parentSessionId: string; sessionId: string; waitMs?: number }): Promise<{ text: string; details?: SubagentToolDetails }>;
+  /** steer_subagent for this parent; text is what that tool returns. */
+  steer(request: { parentSessionId: string; sessionId: string; message: string }): Promise<{ text: string }>;
   /** abort_subagent for this parent; text is what that tool returns. */
   abort(request: { parentSessionId: string; sessionId: string }): Promise<{ text: string; details: SubagentToolDetails }>;
 }
@@ -120,7 +132,7 @@ function bridgeOperations(
       const models = subagentModelChoices(parent.inner.scopedModels ?? [], runtime.getAvailableSnapshot());
       return { profiles, models: models.map((model) => `${model.provider}/${model.id}`) };
     },
-    start(request: SubagentBridgeStart) {
+    start(request: SubagentBridgeV2Start) {
       const parent = required(request.parentSessionId);
       return runtime.start({
         parentContext: { sessionManager: parent.inner.sessionManager },
@@ -130,18 +142,20 @@ function bridgeOperations(
         description: request.description,
         ...(request.model ? { model: request.model } : {}),
         ...(request.thinking ? { thinking: request.thinking } : {}),
+        ...(runInBackground && request.inputFiles !== undefined ? { inputFiles: request.inputFiles } : {}),
+        ...(runInBackground && request.isolation !== undefined ? { isolation: request.isolation } : {}),
         // Neither bridge passes the parent's signal, so parent Stop leaves the child running.
         runInBackground,
       });
     },
-    resume(request: SubagentBridgeResume) {
+    resume(request: SubagentBridgeV2Resume) {
       const parent = required(request.parentSessionId);
       return runtime.resume({
         parentContext: { sessionManager: parent.inner.sessionManager },
         parentToolCallId: request.parentToolCallId,
         sessionId: request.sessionId,
         task: request.task,
-        description: "", // keeps the child's title
+        description: runInBackground ? request.description ?? "" : "",
         runInBackground,
       });
     },
@@ -209,6 +223,10 @@ export function createSubagentBridgeV2(
     async result({ parentSessionId, sessionId, waitMs }) {
       operations.required(parentSessionId);
       return getSubagentResult(runtime, parentSessionId, sessionId, { waitMs });
+    },
+    async steer({ parentSessionId, sessionId, message }) {
+      operations.required(parentSessionId);
+      return steerSubagent(runtime, parentSessionId, sessionId, message);
     },
     async abort({ parentSessionId, sessionId }) {
       operations.required(parentSessionId);
