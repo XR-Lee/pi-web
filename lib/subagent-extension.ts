@@ -235,6 +235,27 @@ function subagentStatusText(run: SubagentRunInfo): string {
     : `Subagent ${run.sessionId} failed: ${run.error ?? "Unknown error"}`;
 }
 
+/** The profile a new `Agent` run uses: the requested one, else general-purpose while it is enabled. */
+export function newSubagentProfile(requested: string | undefined, profiles: readonly SubagentProfile[]): string {
+  if (requested) return requested;
+  const names = profiles.filter((profile) => profile.enabled).map((profile) => profile.name);
+  // Profile names resolve case-insensitively (`resolveSubagentProfile`).
+  const fallback = names.find((name) => name.toLowerCase() === "general-purpose");
+  if (fallback) return fallback;
+  throw new Error(`subagent_type is required: general-purpose is disabled. Available types: ${names.join(", ") || "none"}.`);
+}
+
+/** `resume` keeps the child's creation options: reject any attempt to change them. */
+export function assertResumeOptions(options: { model?: string; thinking?: string; inputFiles?: string[]; isolation?: string }): void {
+  if (options.model || options.thinking) {
+    throw new Error("resume keeps the subagent's model and thinking level; omit model/thinking, or start a new subagent to change them.");
+  }
+  const unsupported = [options.inputFiles?.length ? "input_files" : undefined, options.isolation ? "isolation" : undefined].filter(Boolean);
+  if (unsupported.length > 0) {
+    throw new Error(`resume cannot override create-only options: ${unsupported.join(", ")}. Omit them, or start a new subagent.`);
+  }
+}
+
 export function subagentBackgroundStartedText(sessionId: string): string {
   return `Subagent started in background. Session ID: ${sessionId}. Its unread result will be delivered automatically.`;
 }
@@ -332,15 +353,6 @@ export function createSubagentExtension(
       if (profiles.length === 0) return;
       const profileNames = profiles.map((profile) => profile.name);
       const availableTypes = profileNames.length > 0 ? profileNames.join(", ") : "none";
-      // Read the profiles again: Settings may switch general-purpose off after this description was built.
-      const newSubagentProfile = (requested: string | undefined) => {
-        if (requested) return requested;
-        const names = getProfiles().filter((profile) => profile.enabled).map((profile) => profile.name);
-        // Profile names resolve case-insensitively (`resolveSubagentProfile`).
-        const fallback = names.find((name) => name.toLowerCase() === "general-purpose");
-        if (fallback) return fallback;
-        throw new Error(`subagent_type is required: general-purpose is disabled. Available types: ${names.join(", ") || "none"}.`);
-      };
       const notFound = (ctx: ExtensionContext, sessionId: string) =>
         new Error(subagentNotFoundMessage(ctx.sessionManager.getEntries() as unknown as SessionEntry[], sessionId));
       // A failed subagent run is returned with its details (so the card still links
@@ -381,18 +393,7 @@ export function createSubagentExtension(
         }),
         async execute(toolCallId, params, signal, onUpdate, ctx) {
           const resume = params.resume?.trim();
-          if (resume && (params.model || params.thinking)) {
-            throw new Error("resume keeps the subagent's model and thinking level; omit model/thinking, or start a new subagent to change them.");
-          }
-          if (resume) {
-            const unsupported = [
-              params.input_files?.length ? "input_files" : undefined,
-              params.isolation ? "isolation" : undefined,
-            ].filter(Boolean);
-            if (unsupported.length > 0) {
-              throw new Error(`resume cannot override create-only options: ${unsupported.join(", ")}. Omit them, or start a new subagent.`);
-            }
-          }
+          if (resume) assertResumeOptions({ model: params.model, thinking: params.thinking, inputFiles: params.input_files, isolation: params.isolation });
           const execution = resume
             ? await runtime.resume({
                 parentContext: ctx,
@@ -410,7 +411,8 @@ export function createSubagentExtension(
             : await runtime.start({
             parentContext: ctx,
             parentToolCallId: toolCallId,
-            profile: newSubagentProfile(params.subagent_type),
+            // Read the profiles again: Settings may switch general-purpose off after this description was built.
+            profile: newSubagentProfile(params.subagent_type, getProfiles()),
             task: params.prompt,
             ...(params.input_files ? { inputFiles: params.input_files } : {}),
             description: params.description,

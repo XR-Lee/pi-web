@@ -5,7 +5,9 @@ import type { AgentSessionLike } from "./pi-types";
 import { sideChatParentId } from "./side-chat";
 import {
   abortSubagent,
+  assertResumeOptions,
   getSubagentResult,
+  newSubagentProfile,
   steerSubagent,
   subagentBackgroundStartedText,
   subagentFinalText,
@@ -69,13 +71,20 @@ export interface SubagentBridgeV1 {
   wait(sessionId: string): Promise<SubagentBridgeRun & { text: string }>;
 }
 
-export interface SubagentBridgeV2Start extends SubagentBridgeStart {
+/** `Agent`'s rules: an omitted profile means general-purpose while it is enabled. */
+export interface SubagentBridgeV2Start extends Omit<SubagentBridgeStart, "profile"> {
+  profile?: string;
   inputFiles?: string[];
   isolation?: "worktree";
 }
 
+/** `Agent`'s rules: creation options are rejected, a non-empty description retitles the child. */
 export interface SubagentBridgeV2Resume extends SubagentBridgeResume {
   description?: string;
+  model?: string;
+  thinking?: string;
+  inputFiles?: string[];
+  isolation?: string;
 }
 
 export interface SubagentBridgeV2 {
@@ -138,7 +147,7 @@ function bridgeOperations(
       return runtime.start({
         parentContext: { sessionManager: parent.inner.sessionManager },
         parentToolCallId: request.parentToolCallId,
-        profile: request.profile,
+        profile: newSubagentProfile(request.profile, listProfiles(parent.cwd)),
         task: request.task,
         description: request.description,
         ...(request.model ? { model: request.model } : {}),
@@ -151,6 +160,7 @@ function bridgeOperations(
     },
     resume(request: SubagentBridgeV2Resume) {
       const parent = required(request.parentSessionId);
+      assertResumeOptions(request);
       return runtime.resume({
         parentContext: { sessionManager: parent.inner.sessionManager },
         parentToolCallId: request.parentToolCallId,
