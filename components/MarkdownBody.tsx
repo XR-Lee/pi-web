@@ -5,6 +5,8 @@ import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
 import { iconStroke } from "./iconStroke";
 import { CopyGlyph } from "./CopyGlyph";
+import { WrapGlyph } from "./WrapGlyph";
+import { useMarkdownLayout } from "@/hooks/useMarkdownLayout";
 import { ExportImageIcon, useExportImage } from "./ExportImage";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { lineRangeFromHref, pdfPageFromHref, resolveLocalFileHref, shouldOpenLocalFileInApp } from "@/lib/file-links";
@@ -258,6 +260,8 @@ export function tableSource(markdown: string, start: number, end: number): strin
 
 /** A Markdown table with copy-as-Markdown (when its source is known) and export-as-image chips. */
 export function MarkdownTableBlock({ children, actions = true, getSource }: { children: ReactNode; actions?: boolean; getSource?: () => string }) {
+  // Applies the saved fit preference even while the chips are hidden (streaming).
+  useMarkdownLayout("tableFit");
   return (
     <div className="markdown-table-block">
       <div className="markdown-table-frame">
@@ -268,11 +272,25 @@ export function MarkdownTableBlock({ children, actions = true, getSource }: { ch
       {actions && (
         <div className="markdown-table-actions">
           {/* The table exactly as written, so a paste keeps its Markdown. */}
+          <TableFitButton />
           {getSource && <TableCopyButton getSource={getSource} />}
           <TableExportButton />
         </div>
       )}
     </div>
+  );
+}
+
+function TableFitButton() {
+  const { t } = useI18n();
+  const [fit, toggle] = useMarkdownLayout("tableFit");
+  const label = fit ? t("chat.tableScrollWidth") : t("chat.tableFitWidth");
+  return (
+    <button type="button" className="markdown-table-copy" aria-pressed={fit} title={label} aria-label={t("chat.tableFitWidth")} onClick={toggle}>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={iconStroke(12)} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <WrapGlyph />
+      </svg>
+    </button>
   );
 }
 

@@ -15,6 +15,9 @@ import { takeHighlightBudget, waitForHighlight } from "@/lib/highlight-queue";
 import { streamingCodePieces, type StreamingCodePieces } from "@/lib/markdown-blocks";
 import { prismLanguagesLoaded } from "@/lib/prism-languages";
 import { MarkdownCopyButton } from "./MarkdownCopyButton";
+import { WrapGlyph } from "./WrapGlyph";
+import { iconStroke } from "./iconStroke";
+import { useMarkdownLayout } from "@/hooks/useMarkdownLayout";
 import { ExportImageIcon, useExportImage } from "./ExportImage";
 
 interface MermaidBlockProps {
@@ -345,6 +348,26 @@ export function CodeBlockFrame({ lang, actions, children }: { lang: string; acti
   );
 }
 
+function CodeWrapButton() {
+  const { t } = useI18n();
+  const [wrap, toggle] = useMarkdownLayout("codeWrap");
+  const label = wrap ? t("i18n.disableWrap") : t("i18n.enableWrap");
+  return (
+    <button
+      type="button"
+      className={wrap ? "markdown-code-action is-active" : "markdown-code-action"}
+      aria-pressed={wrap}
+      title={label}
+      aria-label={t("chat.wordWrap")}
+      onClick={toggle}
+    >
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={iconStroke(12)} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <WrapGlyph />
+      </svg>
+    </button>
+  );
+}
+
 interface CodeBlockProps {
   code: string;
   lang: string;
@@ -419,7 +442,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
   }, [isStreaming, highlighted, languagesReady]);
 
   return (
-    <CodeBlockFrame lang={lang} actions={<>{headerAction}<MarkdownCopyButton text={code} /></>}>
+    <CodeBlockFrame lang={lang} actions={<>{headerAction}<CodeWrapButton /><MarkdownCopyButton text={code} /></>}>
       {isStreaming ? (
         <pre
           style={{

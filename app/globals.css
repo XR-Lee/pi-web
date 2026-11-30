@@ -2714,6 +2714,8 @@ pre, code {
   font-size: calc(13px + var(--chat-font-size-offset, 0px));
 }
 .markdown-table-wrap > table { width: max-content; }
+/* Fit mode (useMarkdownLayout): columns shrink to the frame; a table still too wide keeps scrolling. */
+:root[data-table-fit] .markdown-table-wrap > table { width: 100%; }
 /* Copy this table as Markdown: a chip on the header row's right end, outside the scroller. */
 .markdown-table-block {
   position: relative;
@@ -2752,7 +2754,10 @@ pre, code {
 }
 /* Room for the chips, so they never sit on the last heading of a table that fits. */
 .markdown-table-block th:last-child {
-  padding-right: 58px;
+  padding-right: 86px;
+}
+.markdown-table-copy[aria-pressed="true"] {
+  color: var(--accent);
 }
 @media (hover: hover) and (pointer: fine) {
   .markdown-table-copy {
@@ -3577,10 +3582,21 @@ button.question-card-option:not(:disabled):hover {
 .markdown-code-line {
   display: flex;
 }
-/* Long lines scroll the <pre> sideways, like tables; they never wrap. */
+/* Long lines scroll the <pre> sideways, like tables, unless the reader turned wrap on (useMarkdownLayout). */
 .markdown-code-line-text {
   flex: 1 0 auto;
   white-space: pre;
+}
+:root[data-code-wrap] .markdown-code-line-text {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:root[data-code-wrap] .markdown-code-stream-piece {
+  width: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .markdown-code-header {
   font-family: var(--font-ui);
