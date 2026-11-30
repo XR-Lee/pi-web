@@ -432,7 +432,7 @@ html.dark {
   font-variant-numeric: tabular-nums;
 }
 .agents-badge[data-state="running"] {
-  --badge-fill: var(--text);
+  --badge-fill: var(--text-dim);
   color: var(--bg);
 }
 .agents-badge[data-state="failed"] {
@@ -444,7 +444,8 @@ html.dark {
   animation: agents-badge-breathe 1.6s ease-in-out infinite;
 }
 @keyframes agents-badge-breathe {
-  50% { background: color-mix(in srgb, var(--badge-fill) 50%, var(--bg)); }
+  /* 70%, not lower: the number stays legible on the trough's lighter fill. */
+  50% { background: color-mix(in srgb, var(--badge-fill) 70%, var(--bg)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .agents-badge[data-breathing] {
@@ -5962,11 +5963,12 @@ span.token.table {
 .session-status-dot[data-status="awaiting"] { background: var(--warning-dot); }
 .session-status-dot[data-status="error"] { background: var(--danger); }
 /* Not a state: the faint mark idle rows carry (Cursor's read rows). */
-.session-status-dot[data-status="idle"] { background: color-mix(in srgb, var(--text-dim) 25%, transparent); }
+.session-status-dot[data-status="idle"] { background: color-mix(in srgb, var(--text-dim) 15%, transparent); }
 
 @keyframes session-status-breathe {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
+  /* Trough stays well above the idle dot, so running never reads as idle mid-breath. */
+  50% { opacity: 0.5; }
 }
 
 @media (prefers-reduced-motion: reduce) {
