@@ -60,7 +60,7 @@ import {
   SUBAGENT_CONTROL_TOOL_NAMES,
 } from "./subagents";
 import { subagentBuiltinExtensionOptions } from "./subagent-builtin-extensions";
-import { createSubagentBridge, installSubagentBridge } from "./subagent-bridge";
+import { createSubagentBridge, createSubagentBridgeV2, installSubagentBridge } from "./subagent-bridge";
 import { createSubagentController, createSubagentShellTools, getActiveSubagentRuns, hasUnsettledSubagents, isSubagentQueued, SUBAGENT_NOTIFICATION_TYPE, type SubagentController } from "./subagent-runtime";
 import { isSubagentsEnabledForProject } from "./subagent-settings";
 import { resolveProject } from "./worktree";
@@ -2393,7 +2393,9 @@ const SUBAGENT_CONTROLLER = createSubagentController({
   invalidateSessionList: invalidateSessionListCache,
 });
 
-installSubagentBridge(createSubagentBridge(SUBAGENT_CONTROLLER, (sessionId) => getRegistry().get(sessionId), listSubagentProfiles));
+const getBridgeSession = (sessionId: string) => getRegistry().get(sessionId);
+installSubagentBridge(createSubagentBridge(SUBAGENT_CONTROLLER, getBridgeSession, listSubagentProfiles));
+installSubagentBridge(createSubagentBridgeV2(SUBAGENT_CONTROLLER, getBridgeSession, listSubagentProfiles));
 
 export function getSubagentRun(sessionId: string) {
   return SUBAGENT_CONTROLLER.get(sessionId);

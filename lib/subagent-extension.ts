@@ -235,6 +235,109 @@ function subagentStatusText(run: SubagentRunInfo): string {
     : `Subagent ${run.sessionId} failed: ${run.error ?? "Unknown error"}`;
 }
 
+/** The profile a new `Agent` run uses: the requested one, else general-purpose while it is enabled. */
+export function newSubagentProfile(requested: string | undefined, profiles: readonly SubagentProfile[]): string {
+  if (requested) return requested;
+  const names = profiles.filter((profile) => profile.enabled).map((profile) => profile.name);
+  // Profile names resolve case-insensitively (`resolveSubagentProfile`).
+  const fallback = names.find((name) => name.toLowerCase() === "general-purpose");
+  if (fallback) return fallback;
+  throw new Error(`subagent_type is required: general-purpose is disabled. Available types: ${names.join(", ") || "none"}.`);
+}
+
+/** `resume` keeps the child's creation options: reject any attempt to change them. */
+export function assertResumeOptions(options: { model?: string; thinking?: string; inputFiles?: string[]; isolation?: string }): void {
+  if (options.model || options.thinking) {
+    throw new Error("resume keeps the subagent's model and thinking level; omit model/thinking, or start a new subagent to change them.");
+  }
+  const unsupported = [options.inputFiles?.length ? "input_files" : undefined, options.isolation ? "isolation" : undefined].filter(Boolean);
+  if (unsupported.length > 0) {
+    throw new Error(`resume cannot override create-only options: ${unsupported.join(", ")}. Omit them, or start a new subagent.`);
+  }
+}
+
+export function subagentBackgroundStartedText(sessionId: string): string {
+  return `Subagent started in background. Session ID: ${sessionId}. Its unread result will be delivered automatically.`;
+}
+
+function isActiveSubagent(run: SubagentRunInfo): boolean {
+  return run.status === "starting" || run.status === "queued" || run.status === "running";
+}
+
+export async function getSubagentResult(
+  runtime: Pick<SubagentExtensionRuntime, "get" | "consume">,
+  parentSessionId: string,
+  sessionId: string,
+  { waitMs, signal, notFound }: { waitMs?: number; signal?: AbortSignal; notFound?: () => Error } = {},
+): Promise<{ text: string; details?: SubagentToolDetails }> {
+  const deadline = waitMs === undefined ? undefined : Date.now() + waitMs;
+  let run: SubagentRunInfo | null = null;
+  const read = () => deadline === undefined
+    ? runtime.get(parentSessionId, sessionId)
+    : waitWithinBudget(runtime.get(parentSessionId, sessionId), deadline, signal);
+  const timedOut = () => ({
+    text: run
+      ? `Subagent ${run.sessionId} is still ${run.status} after waiting ${waitMs}ms.`
+      : `Timed out waiting ${waitMs}ms for subagent ${sessionId}. Its result lookup is still pending.`,
+    details: run ? subagentToolDetails(run) : undefined,
+  });
+  const first = await read();
+  if (first === WAIT_TIMEOUT) return timedOut();
+  run = first;
+  if (!run) throw notFound?.() ?? new Error(`Subagent not found: ${sessionId}`);
+  while (deadline !== undefined && isActiveSubagent(run)) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return timedOut();
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("Result wait aborted"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, Math.min(500, remainingMs));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    if (Date.now() >= deadline) return timedOut();
+    const next = await read();
+    if (next === WAIT_TIMEOUT) return timedOut();
+    run = next;
+    if (!run) throw new Error(`Subagent not found: ${sessionId}`);
+  }
+  if (!isActiveSubagent(run)) runtime.consume(parentSessionId, run);
+  return { text: subagentFinalText(run), details: subagentToolDetails(run) };
+}
+
+export async function steerSubagent(
+  runtime: Pick<SubagentExtensionRuntime, "steer">,
+  parentSessionId: string,
+  sessionId: string,
+  message: string,
+): Promise<{ text: string }> {
+  await runtime.steer(parentSessionId, sessionId, message);
+  return { text: `Steering message sent to ${sessionId}.` };
+}
+
+export async function abortSubagent(
+  runtime: Pick<SubagentExtensionRuntime, "abort" | "consume">,
+  parentSessionId: string,
+  sessionId: string,
+): Promise<{ text: string; details: SubagentToolDetails }> {
+  const { run, alreadySettled } = await runtime.abort(parentSessionId, sessionId);
+  const settled = !isActiveSubagent(run);
+  // The parent asked for this stop, so it needs no completion notification as well.
+  if (settled) runtime.consume(parentSessionId, run);
+  const text = alreadySettled
+    ? `Subagent ${run.sessionId} already ${run.status}; nothing to stop.`
+    : !settled
+      ? `Stop requested for subagent ${run.sessionId}; it is still ${run.status}. Its result will be delivered after it settles.`
+      : `Subagent ${run.sessionId} stopped (${run.status}). Read its transcript with get_subagent_result or continue it with Agent resume.`;
+  return { text, details: subagentToolDetails(run) };
+}
+
 export function createSubagentExtension(
   runtime: SubagentExtensionRuntime,
   getProfiles: SubagentProfileProvider,
@@ -250,15 +353,6 @@ export function createSubagentExtension(
       if (profiles.length === 0) return;
       const profileNames = profiles.map((profile) => profile.name);
       const availableTypes = profileNames.length > 0 ? profileNames.join(", ") : "none";
-      // Read the profiles again: Settings may switch general-purpose off after this description was built.
-      const newSubagentProfile = (requested: string | undefined) => {
-        if (requested) return requested;
-        const names = getProfiles().filter((profile) => profile.enabled).map((profile) => profile.name);
-        // Profile names resolve case-insensitively (`resolveSubagentProfile`).
-        const fallback = names.find((name) => name.toLowerCase() === "general-purpose");
-        if (fallback) return fallback;
-        throw new Error(`subagent_type is required: general-purpose is disabled. Available types: ${names.join(", ") || "none"}.`);
-      };
       const notFound = (ctx: ExtensionContext, sessionId: string) =>
         new Error(subagentNotFoundMessage(ctx.sessionManager.getEntries() as unknown as SessionEntry[], sessionId));
       // A failed subagent run is returned with its details (so the card still links
@@ -299,18 +393,7 @@ export function createSubagentExtension(
         }),
         async execute(toolCallId, params, signal, onUpdate, ctx) {
           const resume = params.resume?.trim();
-          if (resume && (params.model || params.thinking)) {
-            throw new Error("resume keeps the subagent's model and thinking level; omit model/thinking, or start a new subagent to change them.");
-          }
-          if (resume) {
-            const unsupported = [
-              params.input_files?.length ? "input_files" : undefined,
-              params.isolation ? "isolation" : undefined,
-            ].filter(Boolean);
-            if (unsupported.length > 0) {
-              throw new Error(`resume cannot override create-only options: ${unsupported.join(", ")}. Omit them, or start a new subagent.`);
-            }
-          }
+          if (resume) assertResumeOptions({ model: params.model, thinking: params.thinking, inputFiles: params.input_files, isolation: params.isolation });
           const execution = resume
             ? await runtime.resume({
                 parentContext: ctx,
@@ -328,7 +411,8 @@ export function createSubagentExtension(
             : await runtime.start({
             parentContext: ctx,
             parentToolCallId: toolCallId,
-            profile: newSubagentProfile(params.subagent_type),
+            // Read the profiles again: Settings may switch general-purpose off after this description was built.
+            profile: newSubagentProfile(params.subagent_type, getProfiles()),
             task: params.prompt,
             ...(params.input_files ? { inputFiles: params.input_files } : {}),
             description: params.description,
@@ -352,7 +436,7 @@ export function createSubagentExtension(
               );
             });
             return {
-              content: [{ type: "text", text: `Subagent started in background. Session ID: ${execution.run.sessionId}. Its unread result will be delivered automatically.` }],
+              content: [{ type: "text", text: subagentBackgroundStartedText(execution.run.sessionId) }],
               details: subagentToolDetails(execution.run),
             };
           }
@@ -386,52 +470,12 @@ export function createSubagentExtension(
           timeout_ms: waitTimeoutParameter(DEFAULT_RESULT_WAIT_TIMEOUT_MS),
         }),
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          const timeoutMs = params.timeout_ms ?? DEFAULT_RESULT_WAIT_TIMEOUT_MS;
-          const deadline = Date.now() + timeoutMs;
-          let run: SubagentRunInfo | null = null;
-          const read = () => params.wait
-            ? waitWithinBudget(runtime.get(parentSessionId, params.agent_id), deadline, signal)
-            : runtime.get(parentSessionId, params.agent_id);
-          const timedOut = () => ({
-            content: [{ type: "text" as const, text: run
-              ? `Subagent ${run.sessionId} is still ${run.status} after waiting ${timeoutMs}ms.`
-              : `Timed out waiting ${timeoutMs}ms for subagent ${params.agent_id}. Its result lookup is still pending.` }],
-            details: run ? subagentToolDetails(run) : undefined,
+          const { text, details } = await getSubagentResult(runtime, ctx.sessionManager.getSessionId(), params.agent_id, {
+            waitMs: params.wait ? params.timeout_ms ?? DEFAULT_RESULT_WAIT_TIMEOUT_MS : undefined,
+            signal,
+            notFound: () => notFound(ctx, params.agent_id),
           });
-          const first = await read();
-          if (first === WAIT_TIMEOUT) return timedOut();
-          run = first;
-          if (!run) throw notFound(ctx, params.agent_id);
-          while (params.wait && (run.status === "starting" || run.status === "queued" || run.status === "running")) {
-            const remainingMs = deadline - Date.now();
-            if (remainingMs <= 0) return timedOut();
-            await new Promise<void>((resolve, reject) => {
-              const onAbort = () => {
-                clearTimeout(timer);
-                signal?.removeEventListener("abort", onAbort);
-                reject(new Error("Result wait aborted"));
-              };
-              const timer = setTimeout(() => {
-                signal?.removeEventListener("abort", onAbort);
-                resolve();
-              }, Math.min(500, remainingMs));
-              if (signal?.aborted) onAbort();
-              else signal?.addEventListener("abort", onAbort, { once: true });
-            });
-            if (Date.now() >= deadline) return timedOut();
-            const next = await read();
-            if (next === WAIT_TIMEOUT) return timedOut();
-            run = next;
-            if (!run) throw new Error(`Subagent not found: ${params.agent_id}`);
-          }
-          if (run.status !== "starting" && run.status !== "queued" && run.status !== "running") {
-            runtime.consume(parentSessionId, run);
-          }
-          return {
-            content: [{ type: "text", text: subagentFinalText(run) }],
-            details: subagentToolDetails(run),
-          };
+          return { content: [{ type: "text", text }], details };
         },
       }));
 
@@ -445,9 +489,8 @@ export function createSubagentExtension(
           message: Type.String({ description: "Instruction to inject after the current tool execution." }),
         }),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          await runtime.steer(parentSessionId, params.agent_id, params.message);
-          return { content: [{ type: "text", text: `Steering message sent to ${params.agent_id}.` }], details: undefined };
+          const { text } = await steerSubagent(runtime, ctx.sessionManager.getSessionId(), params.agent_id, params.message);
+          return { content: [{ type: "text", text }], details: undefined };
         },
       }));
 
@@ -460,17 +503,8 @@ export function createSubagentExtension(
           agent_id: Type.String({ description: "Subagent session ID." }),
         }),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          const { run, alreadySettled } = await runtime.abort(parentSessionId, params.agent_id);
-          const settled = run.status !== "starting" && run.status !== "queued" && run.status !== "running";
-          // The parent asked for this stop, so it needs no completion notification as well.
-          if (settled) runtime.consume(parentSessionId, run);
-          const text = alreadySettled
-            ? `Subagent ${run.sessionId} already ${run.status}; nothing to stop.`
-            : !settled
-              ? `Stop requested for subagent ${run.sessionId}; it is still ${run.status}. Its result will be delivered after it settles.`
-              : `Subagent ${run.sessionId} stopped (${run.status}). Read its transcript with get_subagent_result or continue it with Agent resume.`;
-          return { content: [{ type: "text", text }], details: subagentToolDetails(run) };
+          const { text, details } = await abortSubagent(runtime, ctx.sessionManager.getSessionId(), params.agent_id);
+          return { content: [{ type: "text", text }], details };
         },
       }));
     },
