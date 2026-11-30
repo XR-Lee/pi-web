@@ -75,7 +75,8 @@ export interface SubagentBridgeV1 {
 export interface SubagentBridgeV2Start extends Omit<SubagentBridgeStart, "profile"> {
   profile?: string;
   inputFiles?: string[];
-  isolation?: "worktree";
+  /** As `Agent`: only "worktree" isolates; other values keep the profile default. */
+  isolation?: string;
 }
 
 /** `Agent`'s rules: creation options are rejected, a non-empty description retitles the child. */
@@ -153,7 +154,7 @@ function bridgeOperations(
         ...(request.model ? { model: request.model } : {}),
         ...(request.thinking ? { thinking: request.thinking } : {}),
         ...(runInBackground && request.inputFiles !== undefined ? { inputFiles: request.inputFiles } : {}),
-        ...(runInBackground && request.isolation !== undefined ? { isolation: request.isolation } : {}),
+        ...(runInBackground && request.isolation === "worktree" ? { isolation: "worktree" as const } : {}),
         // Neither bridge passes the parent's signal, so parent Stop leaves the child running.
         runInBackground,
       });
