@@ -235,6 +235,78 @@ function subagentStatusText(run: SubagentRunInfo): string {
     : `Subagent ${run.sessionId} failed: ${run.error ?? "Unknown error"}`;
 }
 
+export function subagentBackgroundStartedText(sessionId: string): string {
+  return `Subagent started in background. Session ID: ${sessionId}. Its unread result will be delivered automatically.`;
+}
+
+function isActiveSubagent(run: SubagentRunInfo): boolean {
+  return run.status === "starting" || run.status === "queued" || run.status === "running";
+}
+
+export async function getSubagentResult(
+  runtime: Pick<SubagentExtensionRuntime, "get" | "consume">,
+  parentSessionId: string,
+  sessionId: string,
+  { waitMs, signal, notFound }: { waitMs?: number; signal?: AbortSignal; notFound?: () => Error } = {},
+): Promise<{ text: string; details?: SubagentToolDetails }> {
+  const deadline = waitMs === undefined ? undefined : Date.now() + waitMs;
+  let run: SubagentRunInfo | null = null;
+  const read = () => deadline === undefined
+    ? runtime.get(parentSessionId, sessionId)
+    : waitWithinBudget(runtime.get(parentSessionId, sessionId), deadline, signal);
+  const timedOut = () => ({
+    text: run
+      ? `Subagent ${run.sessionId} is still ${run.status} after waiting ${waitMs}ms.`
+      : `Timed out waiting ${waitMs}ms for subagent ${sessionId}. Its result lookup is still pending.`,
+    details: run ? subagentToolDetails(run) : undefined,
+  });
+  const first = await read();
+  if (first === WAIT_TIMEOUT) return timedOut();
+  run = first;
+  if (!run) throw notFound?.() ?? new Error(`Subagent not found: ${sessionId}`);
+  while (deadline !== undefined && isActiveSubagent(run)) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return timedOut();
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("Result wait aborted"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, Math.min(500, remainingMs));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    if (Date.now() >= deadline) return timedOut();
+    const next = await read();
+    if (next === WAIT_TIMEOUT) return timedOut();
+    run = next;
+    if (!run) throw new Error(`Subagent not found: ${sessionId}`);
+  }
+  if (!isActiveSubagent(run)) runtime.consume(parentSessionId, run);
+  return { text: subagentFinalText(run), details: subagentToolDetails(run) };
+}
+
+export async function abortSubagent(
+  runtime: Pick<SubagentExtensionRuntime, "abort" | "consume">,
+  parentSessionId: string,
+  sessionId: string,
+): Promise<{ text: string; details: SubagentToolDetails }> {
+  const { run, alreadySettled } = await runtime.abort(parentSessionId, sessionId);
+  const settled = !isActiveSubagent(run);
+  // The parent asked for this stop, so it needs no completion notification as well.
+  if (settled) runtime.consume(parentSessionId, run);
+  const text = alreadySettled
+    ? `Subagent ${run.sessionId} already ${run.status}; nothing to stop.`
+    : !settled
+      ? `Stop requested for subagent ${run.sessionId}; it is still ${run.status}. Its result will be delivered after it settles.`
+      : `Subagent ${run.sessionId} stopped (${run.status}). Read its transcript with get_subagent_result or continue it with Agent resume.`;
+  return { text, details: subagentToolDetails(run) };
+}
+
 export function createSubagentExtension(
   runtime: SubagentExtensionRuntime,
   getProfiles: SubagentProfileProvider,
@@ -352,7 +424,7 @@ export function createSubagentExtension(
               );
             });
             return {
-              content: [{ type: "text", text: `Subagent started in background. Session ID: ${execution.run.sessionId}. Its unread result will be delivered automatically.` }],
+              content: [{ type: "text", text: subagentBackgroundStartedText(execution.run.sessionId) }],
               details: subagentToolDetails(execution.run),
             };
           }
@@ -386,52 +458,12 @@ export function createSubagentExtension(
           timeout_ms: waitTimeoutParameter(DEFAULT_RESULT_WAIT_TIMEOUT_MS),
         }),
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          const timeoutMs = params.timeout_ms ?? DEFAULT_RESULT_WAIT_TIMEOUT_MS;
-          const deadline = Date.now() + timeoutMs;
-          let run: SubagentRunInfo | null = null;
-          const read = () => params.wait
-            ? waitWithinBudget(runtime.get(parentSessionId, params.agent_id), deadline, signal)
-            : runtime.get(parentSessionId, params.agent_id);
-          const timedOut = () => ({
-            content: [{ type: "text" as const, text: run
-              ? `Subagent ${run.sessionId} is still ${run.status} after waiting ${timeoutMs}ms.`
-              : `Timed out waiting ${timeoutMs}ms for subagent ${params.agent_id}. Its result lookup is still pending.` }],
-            details: run ? subagentToolDetails(run) : undefined,
+          const { text, details } = await getSubagentResult(runtime, ctx.sessionManager.getSessionId(), params.agent_id, {
+            waitMs: params.wait ? params.timeout_ms ?? DEFAULT_RESULT_WAIT_TIMEOUT_MS : undefined,
+            signal,
+            notFound: () => notFound(ctx, params.agent_id),
           });
-          const first = await read();
-          if (first === WAIT_TIMEOUT) return timedOut();
-          run = first;
-          if (!run) throw notFound(ctx, params.agent_id);
-          while (params.wait && (run.status === "starting" || run.status === "queued" || run.status === "running")) {
-            const remainingMs = deadline - Date.now();
-            if (remainingMs <= 0) return timedOut();
-            await new Promise<void>((resolve, reject) => {
-              const onAbort = () => {
-                clearTimeout(timer);
-                signal?.removeEventListener("abort", onAbort);
-                reject(new Error("Result wait aborted"));
-              };
-              const timer = setTimeout(() => {
-                signal?.removeEventListener("abort", onAbort);
-                resolve();
-              }, Math.min(500, remainingMs));
-              if (signal?.aborted) onAbort();
-              else signal?.addEventListener("abort", onAbort, { once: true });
-            });
-            if (Date.now() >= deadline) return timedOut();
-            const next = await read();
-            if (next === WAIT_TIMEOUT) return timedOut();
-            run = next;
-            if (!run) throw new Error(`Subagent not found: ${params.agent_id}`);
-          }
-          if (run.status !== "starting" && run.status !== "queued" && run.status !== "running") {
-            runtime.consume(parentSessionId, run);
-          }
-          return {
-            content: [{ type: "text", text: subagentFinalText(run) }],
-            details: subagentToolDetails(run),
-          };
+          return { content: [{ type: "text", text }], details };
         },
       }));
 
@@ -460,17 +492,8 @@ export function createSubagentExtension(
           agent_id: Type.String({ description: "Subagent session ID." }),
         }),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-          const parentSessionId = ctx.sessionManager.getSessionId();
-          const { run, alreadySettled } = await runtime.abort(parentSessionId, params.agent_id);
-          const settled = run.status !== "starting" && run.status !== "queued" && run.status !== "running";
-          // The parent asked for this stop, so it needs no completion notification as well.
-          if (settled) runtime.consume(parentSessionId, run);
-          const text = alreadySettled
-            ? `Subagent ${run.sessionId} already ${run.status}; nothing to stop.`
-            : !settled
-              ? `Stop requested for subagent ${run.sessionId}; it is still ${run.status}. Its result will be delivered after it settles.`
-              : `Subagent ${run.sessionId} stopped (${run.status}). Read its transcript with get_subagent_result or continue it with Agent resume.`;
-          return { content: [{ type: "text", text }], details: subagentToolDetails(run) };
+          const { text, details } = await abortSubagent(runtime, ctx.sessionManager.getSessionId(), params.agent_id);
+          return { content: [{ type: "text", text }], details };
         },
       }));
     },
