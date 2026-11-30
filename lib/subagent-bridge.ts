@@ -16,7 +16,7 @@ import {
   type SubagentToolDetails,
 } from "./subagent-extension";
 import type { SubagentController } from "./subagent-runtime";
-import { readSubagentMetadata, type SubagentProfile, type SubagentRunInfo } from "./subagents";
+import { readSubagentMetadata, subagentNotFoundMessage, type SubagentProfile, type SubagentRunInfo } from "./subagents";
 
 export const SUBAGENT_BRIDGE_KEY = Symbol.for("pi-web.subagent-bridge.v1");
 export const SUBAGENT_BRIDGE_V2_KEY = Symbol.for("pi-web.subagent-bridge.v2");
@@ -85,7 +85,8 @@ export interface SubagentBridgeV2 {
   start(request: SubagentBridgeV2Start): Promise<SubagentBridgeRun & { text: string }>;
   resume(request: SubagentBridgeV2Resume): Promise<SubagentBridgeRun & { text: string }>;
   /** get_subagent_result for this parent (ownership checked); text is what that tool returns. */
-  result(request: { parentSessionId: string; sessionId: string; waitMs?: number }): Promise<{ text: string; details?: SubagentToolDetails }>;
+  /** signal: the caller's turn; aborting it ends the wait without consuming, as Stop does for the native tool. */
+  result(request: { parentSessionId: string; sessionId: string; waitMs?: number; signal?: AbortSignal }): Promise<{ text: string; details?: SubagentToolDetails }>;
   /** steer_subagent for this parent; text is what that tool returns. */
   steer(request: { parentSessionId: string; sessionId: string; message: string }): Promise<{ text: string }>;
   /** abort_subagent for this parent; text is what that tool returns. */
@@ -220,9 +221,13 @@ export function createSubagentBridgeV2(
     async resume(request) {
       return report(request.parentSessionId, await operations.resume(request));
     },
-    async result({ parentSessionId, sessionId, waitMs }) {
-      operations.required(parentSessionId);
-      return getSubagentResult(runtime, parentSessionId, sessionId, { waitMs });
+    async result({ parentSessionId, sessionId, waitMs, signal }) {
+      const parent = operations.required(parentSessionId);
+      return getSubagentResult(runtime, parentSessionId, sessionId, {
+        waitMs,
+        signal,
+        notFound: () => new Error(subagentNotFoundMessage(parent.inner.sessionManager.getEntries() as unknown as SessionEntry[], sessionId)),
+      });
     },
     async steer({ parentSessionId, sessionId, message }) {
       operations.required(parentSessionId);
