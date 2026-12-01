@@ -162,6 +162,35 @@ test("file mutation routes require same origin and protect Git paths before look
 const diffRequest = (cwd, filePath) => request(diff, "/api/git/diff", { cwd, path: filePath });
 const link = (target, destination) => fs.symlinkSync(target, destination, process.platform === "win32" ? "junction" : "dir");
 
+test("path kind distinguishes folders from extensionless files without broadening Files access", async () => {
+  const root = fixture();
+  const folder = path.join(root, "贵阳 出差.pdf");
+  const file = path.join(root, "README");
+  const outside = fs.mkdtempSync(path.join(base, "kind-outside-"));
+  const escape = path.join(root, "escape");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(file, "hello");
+  link(outside, escape);
+
+  const sessionId = "550e8400-e29b-41d4-a716-446655440001";
+  const sessions = path.join(process.env.PI_CODING_AGENT_DIR, "sessions", "fixture");
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.writeFileSync(path.join(sessions, `2026-01-01_${sessionId}.jsonl`), [
+    { type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00.000Z", cwd: root },
+    { type: "message", id: "entry-1", parentId: null, message: { role: "user", content: outside } },
+  ].map(JSON.stringify).join("\n") + "\n");
+  assert.equal(await isFilePathReferencedBySession(outside, sessionId), true);
+
+  const kind = (target) => files(new NextRequest(`http://localhost/api/files/x?type=kind&sessionId=${sessionId}`), {
+    params: Promise.resolve({ path: [target.replace(/^\/+/, "")] }),
+  });
+  assert.deepEqual(await (await kind(folder)).json(), { isDirectory: true });
+  assert.deepEqual(await (await kind(file)).json(), { isDirectory: false });
+  assert.equal((await kind(outside)).status, 403);
+  assert.equal((await kind(escape)).status, 403);
+  assert.equal((await kind(path.join(root, "missing"))).status, 404);
+});
+
 test("text reads decode UTF-16 BOMs before binary detection, while real NUL data is refused", async () => {
   const root = fixture();
   const content = "Text 你好 😀";

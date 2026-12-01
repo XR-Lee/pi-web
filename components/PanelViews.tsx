@@ -1,10 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "@/hooks/useI18n";
 import { useMenuDismiss } from "@/hooks/useMenuDismiss";
-import { getFileName, getRelativeFilePath } from "@/lib/file-paths";
+import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import type { GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
 import { turnScopedChanges } from "@/lib/turn-changes";
 import { FileExplorer, GIT_STATUS_KEYS, type FileExplorerHandle } from "./FileExplorer";
@@ -194,7 +194,7 @@ export function FilesView({ cwd, active, refreshKey, onRefresh, explorerRef, onO
   onAtMention?: (relativePath: string, isDir: boolean, sourceCwd?: string) => void;
   onAtMentions?: (relativePaths: string[], sourceCwd?: string) => void;
   onFileMutation?: (from: string, to?: string) => void;
-  reveal: { cwd: string; path: string; nonce: number } | null;
+  reveal: { cwd: string; path: string; nonce: number; expandTarget?: boolean } | null;
   worktreeInfo: PanelWorktreeInfo | null;
   /** The sidebar's projects; null hides the project menu (a docked column follows its tab). */
   projects?: { root: string; name: string }[] | null;
@@ -210,6 +210,36 @@ export function FilesView({ cwd, active, refreshKey, onRefresh, explorerRef, onO
   const [uploadBusy, setUploadBusy] = useState(false);
   const [canCollapse, setCanCollapse] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [nameDescending, setNameDescending] = useState(false);
+  const [listView, setListView] = useState(false);
+  const [location, setLocation] = useState({ root: cwd, directory: cwd, revealNonce: 0 });
+  const newReveal = reveal?.cwd === cwd && reveal.nonce !== location.revealNonce ? reveal : null;
+  if (location.root !== cwd || newReveal) {
+    const target = newReveal && listView
+      ? newReveal.expandTarget ? newReveal.path : getFileDirectory(newReveal.path)
+      : undefined;
+    setLocation({
+      root: cwd,
+      directory: target && getRelativeFilePath(target, cwd) !== target ? target : cwd,
+      revealNonce: newReveal?.nonce ?? location.revealNonce,
+    });
+  }
+  const directory = listView && location.root === cwd ? location.directory : cwd;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (listView && scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [directory, listView]);
+  const openDirectory = useCallback((path: string) => {
+    if (uploadBusy) return;
+    setLocation((current) => ({ ...current, directory: getRelativeFilePath(path, cwd) !== path ? path : cwd }));
+  }, [cwd, uploadBusy]);
+  const listReveal = useMemo(() => {
+    if (!listView || reveal?.cwd !== cwd) return null;
+    const target = reveal.expandTarget ? reveal.path : getFileDirectory(reveal.path);
+    return target === directory ? { ...reveal, cwd: directory } : null;
+  }, [listView, cwd, directory, reveal]);
+  // The dock follows the project, even when a file was opened several folders deep.
+  const openListFile: typeof onOpenFile = useCallback((path, name, options) => onOpenFile(path, name, { ...options, cwd }), [cwd, onOpenFile]);
   const worktrees = worktreeInfo && worktreeInfo.worktrees.length > 1 ? worktreeInfo.worktrees : null;
   const current = worktrees?.find((worktree) => worktree.path === worktreeInfo?.currentWorktreePath);
   const currentProject = projects?.find((project) => project.root === projectRoot);
@@ -250,11 +280,26 @@ export function FilesView({ cwd, active, refreshKey, onRefresh, explorerRef, onO
           <polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" />
         </IconButton>
       )}
+      {listView && directory !== cwd && (
+        <IconButton title={t("files.parentFolder", { path: getRelativeFilePath(directory, cwd) })} disabled={uploadBusy} onClick={() => openDirectory(getFileDirectory(directory))}>
+          <path d="M6 11l6-6 6 6M12 5v14" />
+        </IconButton>
+      )}
       <span className="file-toolbar-spacer" />
       <IconButton title={t("sidebar.searchFiles")} pressed={searchOpen} onClick={() => explorerRef.current?.toggleSearch()}>
         <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
       </IconButton>
-      {canCollapse && (
+      <IconButton title={t(listView ? "files.switchToTreeView" : "files.switchToListView")} disabled={uploadBusy} onClick={() => {
+        openDirectory(cwd);
+        setListView((current) => !current);
+      }}>
+        {listView ? <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" /> : <path d="M4 4v14h4M4 10h4m4 0h8m-8 8h8" />}
+      </IconButton>
+      <IconButton title={t(nameDescending ? "files.nameAscending" : "files.nameDescending")} onClick={() => setNameDescending((descending) => !descending)}>
+        <path d="M4 6h10M4 12h7M4 18h4M19 6v12" />
+        <path d={nameDescending ? "m16 15 3 3 3-3" : "m16 9 3-3 3 3"} />
+      </IconButton>
+      {!listView && canCollapse && (
         <IconButton title={t("sidebar.collapseAll")} onClick={() => explorerRef.current?.collapseAll()}>
           <polyline points="7 20 12 15 17 20" /><polyline points="7 4 12 9 17 4" />
         </IconButton>
@@ -283,11 +328,12 @@ export function FilesView({ cwd, active, refreshKey, onRefresh, explorerRef, onO
   );
   return (
     <div className="panel-view">
-      <div className="panel-view-scroll scroll-fade-block">
+      <div className="panel-view-scroll scroll-fade-block" ref={scrollRef}>
         <FileExplorer
           ref={explorerRef}
-          cwd={cwd}
-          onOpenFile={onOpenFile}
+          cwd={directory}
+          onOpenFile={listView ? openListFile : onOpenFile}
+          onOpenDirectory={listView ? openDirectory : undefined}
           active={active}
           refreshKey={refreshKey}
           onAtMention={onAtMention}
@@ -297,7 +343,8 @@ export function FilesView({ cwd, active, refreshKey, onRefresh, explorerRef, onO
           onCanCollapseChange={setCanCollapse}
           onSearchOpenChange={setSearchOpen}
           toolbar={toolbar}
-          reveal={reveal}
+          nameDescending={nameDescending}
+          reveal={listView ? listReveal : reveal}
           activePath={activePath}
         />
       </div>

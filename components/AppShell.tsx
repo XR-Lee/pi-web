@@ -84,7 +84,7 @@ import { useOpenSessionLeases } from "@/hooks/useOpenSessionLeases";
 import { copyText } from "@/lib/clipboard";
 import { sendAgentCommand as postAgentCommand } from "@/lib/agent-client";
 import type { CacheKeepaliveStatus } from "@/lib/cache-keepalive";
-import { getFileName, getRelativeFilePath, joinFilePath, normalizeFilePathSlashes } from "@/lib/file-paths";
+import { encodeFilePathForApi, getFileName, getRelativeFilePath, joinFilePath, normalizeFilePathSlashes } from "@/lib/file-paths";
 import { CHAT_WORKSPACE_STORAGE_KEY, restoreChatWorkspace, serializeChatWorkspace } from "@/lib/chat-workspace-state";
 import { getForkSessionName, getSessionDisplayTitle } from "@/lib/session-display-title";
 import { getSideChatName } from "@/lib/side-chat";
@@ -2439,20 +2439,6 @@ export function AppShell() {
     if (isMobile) setSidebarOpen(false);
   }, [isMobile, openRightPanelAfterRender]);
 
-  // One-shot request for the viewer of `path` to scroll to and mark lines (quote chips).
-  const [fileReveal, setFileReveal] = useState<{ path: string; target: FileReveal } | null>(null);
-  const handleOpenLinkedFile = useCallback((filePath: string, sourceSessionId: string | null, page?: number, reveal?: FileReveal) => {
-    setFileReveal(reveal ? { path: filePath, target: reveal } : null);
-    const sourceCwd = sourceSessionId
-      ? chatTabsRef.current.find((tab) => tab.id === sourceSessionId)?.session?.cwd
-      : undefined;
-    handleOpenFile(filePath, getFileName(filePath), {
-      sourceSessionId,
-      cwd: sourceCwd,
-      ...(page !== undefined ? { page } : {}),
-    });
-  }, [handleOpenFile]);
-
   const handleOpenTerminal = useCallback((cwd: string) => {
     const existing = terminalTabs.find((tab) => tab.cwd === cwd);
     const tab = existing ?? newTerminalTab(cwd);
@@ -2561,13 +2547,41 @@ export function AppShell() {
   }, []);
   // One-shot request: the panel (and the sidebar's selected project) moves to `cwd`; the Files view
   // also shows `path` in the tree.
-  const [explorerReveal, setExplorerReveal] = useState<{ cwd: string; path: string; nonce: number } | null>(null);
-  const showInPanel = useCallback((cwd: string, view: PanelView, path = cwd) => {
-    setExplorerReveal((previous) => ({ cwd, path, nonce: (previous?.nonce ?? 0) + 1 }));
+  const [explorerReveal, setExplorerReveal] = useState<{ cwd: string; path: string; nonce: number; expandTarget?: boolean } | null>(null);
+  const showInPanel = useCallback((cwd: string, view: PanelView, path = cwd, expandTarget = false) => {
+    setExplorerReveal((previous) => ({ cwd, path, nonce: (previous?.nonce ?? 0) + 1, expandTarget }));
     selectPanelView(view);
     setRightPanelOpen(true);
     if (isMobile) setSidebarOpen(false);
   }, [isMobile, selectPanelView]);
+
+  // One-shot request for the viewer of `path` to scroll to and mark lines (quote chips).
+  const [fileReveal, setFileReveal] = useState<{ path: string; target: FileReveal } | null>(null);
+  const linkedFileRequest = useRef(0);
+  const handleOpenLinkedFile = useCallback(async (filePath: string, sourceSessionId: string | null, page?: number, reveal?: FileReveal) => {
+    const request = ++linkedFileRequest.current;
+    const sourceSession = sourceSessionId
+      ? chatTabsRef.current.find((tab) => tab.id === sourceSessionId)?.session
+      : undefined;
+    const panelCwd = activeCwdRef.current ?? undefined;
+    const cwd = sourceSession?.cwd ?? panelCwd;
+    const encoded = encodeFilePathForApi(filePath);
+    const isDirectory = await fetch(`/api/files/${encoded}?type=kind`, { cache: "no-store" })
+      .then(async (response) => response.ok && (await response.json()).isDirectory === true)
+      .catch(() => false);
+    if (request !== linkedFileRequest.current) return;
+    if (isDirectory) {
+      const root = [panelCwd, sourceSession?.cwd, sourceSession?.projectRoot].find((candidate) =>
+        candidate && (normalizeFilePathSlashes(candidate) === normalizeFilePathSlashes(filePath)
+          || getRelativeFilePath(filePath, candidate) !== filePath));
+      showInPanel(root ?? filePath, "files", filePath, true);
+      return;
+    }
+    // Keep the viewer's errors and its session-reference access for individual files.
+    setFileReveal(reveal ? { path: filePath, target: reveal } : null);
+    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId, cwd, page });
+  }, [handleOpenFile, showInPanel]);
+
   // A chat tab's "Show in sidebar": the only path that unfolds or scrolls the sidebar for a session.
   const [sidebarReveal, setSidebarReveal] = useState<{ sessionId: string; nonce: number } | null>(null);
   const handleRevealInSidebar = useCallback((sessionId: string) => {

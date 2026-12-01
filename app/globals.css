@@ -772,6 +772,14 @@ html.dark {
 .file-search-bar + .file-search-bar {
   margin-top: 4px;
 }
+.file-list-folder-name {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: start;
+  cursor: pointer;
+}
 .file-search-bar > .sidebar-search-field {
   flex: 1;
   min-width: 0;

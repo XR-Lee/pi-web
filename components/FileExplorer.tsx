@@ -13,6 +13,7 @@ import {
   normalizeFilePathSlashes,
 } from "@/lib/file-paths";
 import { readExpandedPaths, rememberExpandedPaths } from "@/lib/file-tree-expansion";
+import { sortFileTreeSiblings } from "@/lib/file-tree-sort";
 import type { GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
 import type { FileIndexEntry } from "@/lib/file-fuzzy";
 import { buildSearchTree, type SearchTreeNode } from "@/lib/search-tree";
@@ -58,10 +59,12 @@ interface Props {
   onSearchOpenChange?: (open: boolean) => void;
   /** The head row above the tree (project/worktree menus, search, upload, refresh); the search field opens below it. */
   toolbar?: React.ReactNode;
+  onOpenDirectory?: (path: string) => void;
   /** Docked beside an open file: that file's row stays marked. */
   activePath?: string;
   /** Expand to, select and scroll to `path` once the explorer shows `cwd`. */
-  reveal?: { cwd: string; path: string; nonce: number } | null;
+  reveal?: { cwd: string; path: string; nonce: number; expandTarget?: boolean } | null;
+  nameDescending?: boolean;
 }
 
 export interface FileExplorerHandle {
@@ -190,6 +193,7 @@ function TreeNode({
   onAtMention,
   expandedPaths,
   onToggleExpanded,
+  onOpenDirectory,
   refreshToken,
   highlightedPaths,
   dropTargetPath,
@@ -199,6 +203,7 @@ function TreeNode({
   deleteMark,
   revealed,
   activePath,
+  nameDescending = false,
   t,
 }: {
   node: FileNode;
@@ -208,6 +213,7 @@ function TreeNode({
   onAtMention?: (relativePath: string, isDir: boolean, sourceCwd?: string) => void;
   expandedPaths: Set<string>;
   onToggleExpanded: (fullPath: string, open: boolean) => void;
+  onOpenDirectory?: (path: string) => void;
   refreshToken?: string;
   highlightedPaths: Set<string>;
   dropTargetPath: string | null;
@@ -220,9 +226,11 @@ function TreeNode({
   revealed: { path: string; nonce: number } | null;
   /** The file the panel shows beside this tree (docked): marked like a reveal and kept in view. */
   activePath?: string;
+  nameDescending?: boolean;
   t: Translate;
 }) {
-  const open = expandedPaths.has(node.fullPath);
+  const FolderName = onOpenDirectory && node.isDir ? "button" : "span";
+  const open = !onOpenDirectory && expandedPaths.has(node.fullPath);
   const isRevealed = revealed?.path === node.fullPath || activePath === node.fullPath;
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -247,6 +255,7 @@ function TreeNode({
     gitStatus !== undefined || changedDirectoryPaths.has(normalizedPath)
   );
   const [children, setChildren] = useState<FileNode[]>(node.children ?? []);
+  const sortedChildren = useMemo(() => sortFileTreeSiblings(children, nameDescending), [children, nameDescending]);
   const [loaded, setLoaded] = useState(node.loaded ?? false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -283,12 +292,12 @@ function TreeNode({
       return;
     }
     if (node.isDir) {
-      const next = !open;
-      onToggleExpanded(node.fullPath, next);
+      if (onOpenDirectory) onOpenDirectory(node.fullPath);
+      else onToggleExpanded(node.fullPath, !open);
     } else {
       onOpenFile(node.fullPath, node.name, { cwd, preview: true });
     }
-  }, [cwd, node.isDir, node.fullPath, node.name, open, onOpenFile, onToggleExpanded]);
+  }, [cwd, node.isDir, node.fullPath, node.name, open, onOpenDirectory, onOpenFile, onToggleExpanded]);
 
   useEffect(() => {
     if (open && !loaded) void loadChildren();
@@ -376,7 +385,13 @@ function TreeNode({
             only ~4px wide, so centered it leaves a wider gap to the name than file icons
             do. Shifting it 4.5px right gives the same ~8.5px ink-to-name gap as file icons;
             the gap reads as belonging, the column offset does not. */}
-        {node.isDir ? (
+        {node.isDir && onOpenDirectory ? (
+          <span className="sidebar-section-gutter">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 19V5h7l2 3h9v11z" />
+            </svg>
+          </span>
+        ) : node.isDir ? (
           <span className="sidebar-section-gutter" style={{ paddingLeft: 9, boxSizing: "border-box" }}>
             <SidebarChevronGlyph open={open} />
           </span>
@@ -385,7 +400,9 @@ function TreeNode({
             {getFileIcon(node.name, 13)}
           </span>
         )}
-        <span
+        <FolderName
+          type={FolderName === "button" ? "button" : undefined}
+          className={FolderName === "button" ? "file-list-folder-name" : undefined}
           style={{
             fontSize: 12,
             color: hovered || isRevealed ? "var(--text)" : "var(--text-muted)",
@@ -397,7 +414,7 @@ function TreeNode({
           title={node.fullPath}
         >
           {node.name}
-        </span>
+        </FolderName>
         {highlighted && (
           <span
             title={t("files.newlyUploaded")}
@@ -477,7 +494,7 @@ function TreeNode({
       </div>
       {node.isDir && open && (
         <div>
-          {children.map((child) => (
+          {sortedChildren.map((child) => (
             <TreeNode
               key={child.fullPath}
               node={child}
@@ -496,6 +513,7 @@ function TreeNode({
               deleteMark={deleteMark}
               revealed={revealed}
               activePath={activePath}
+              nameDescending={nameDescending}
               t={t}
             />
           ))}
@@ -552,10 +570,13 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   onCanCollapseChange,
   onSearchOpenChange,
   toolbar,
+  onOpenDirectory,
   reveal = null,
+  nameDescending = false,
   activePath,
 }, ref) {
   const { t } = useI18n();
+  const listMode = Boolean(onOpenDirectory);
   // Hidden, a cwd switch or run-time refresh waits; showing it again loads the latest once.
   const [shown, setShown] = useState({ cwd: requestedCwd, refreshKey: requestedRefreshKey });
   const nextShown = shownExplorerTarget(shown, { cwd: requestedCwd, refreshKey: requestedRefreshKey }, active);
@@ -602,6 +623,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const [searchExpanded, setSearchExpanded] = useState<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement>(null);
   const prevCwdRef = useRef<string | null>(null);
+  const prevListModeRef = useRef(listMode);
   const gitStatusCwdRef = useRef<string | null>(null);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const fileDragDepthRef = useRef(0);
@@ -776,6 +798,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }, [cwd, expandedPaths]);
 
   const expandToDirectory = useCallback((directory: string) => {
+    if (listMode) return;
     const root = normalizeFilePathSlashes(cwd).replace(/\/$/, "");
     setExpandedPaths((previous) => {
       const next = new Set(previous);
@@ -786,7 +809,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       rememberExpandedPaths(cwd, [...next]);
       return next;
     });
-  }, [cwd]);
+  }, [cwd, listMode]);
 
   const manage = useCallback(async (target: string, type: "mkdir" | "rename" | "move", body: { name: string } | { directory: string }) => {
     setFileMenu(null);
@@ -949,7 +972,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const roots = tree?.cwd === cwd ? tree.roots : [];
   const staleTree = staleExplorerTree(tree, cwd, loading, error);
   const staleCwd = staleTree?.cwd;
-  const staleExpanded = useMemo(() => staleCwd ? new Set(readExpandedPaths(staleCwd)) : null, [staleCwd]);
+  const staleExpanded = useMemo(() => staleCwd && !listMode ? new Set(readExpandedPaths(staleCwd)) : null, [staleCwd, listMode]);
   const treeVisible = !hasSearchQuery;
   const canCollapse = treeVisible && expandedPaths.size > 0;
   useEffect(() => {
@@ -963,13 +986,17 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
 
   useEffect(() => {
     const cwdChanged = prevCwdRef.current !== cwd;
+    const modeChanged = prevListModeRef.current !== listMode;
     prevCwdRef.current = cwd;
+    prevListModeRef.current = listMode;
 
-    // Swap expanded state only when cwd changes, not on refreshKey bumps; each cwd gets back the folders it had open
-    if (cwdChanged) {
+    if (!listMode && (cwdChanged || modeChanged)) {
       const restored = readExpandedPaths(cwd);
       setExpandedPaths(new Set(restored));
       rememberExpandedPaths(cwd, restored);
+    }
+    if (modeChanged || (listMode && cwdChanged)) setSearchQuery("");
+    if (cwdChanged) {
       setHighlightedPaths(new Set());
       setRevealed(null);
       setUploadSummary(null);
@@ -989,11 +1016,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [cwd, refreshKey, treeRefreshKey]);
+  }, [cwd, refreshKey, treeRefreshKey, listMode]);
 
   // Docked beside an open file: open the folders down to it, once per file (a later collapse sticks).
   useEffect(() => {
-    if (!activePath) return;
+    if (!activePath || listMode) return;
     const root = normalizeFilePathSlashes(cwd).replace(/\/$/, "");
     const path = normalizeFilePathSlashes(activePath);
     if (!path.startsWith(`${root}/`)) return;
@@ -1006,7 +1033,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       rememberExpandedPaths(cwd, [...next]);
       return next;
     });
-  }, [cwd, activePath]);
+  }, [cwd, activePath, listMode]);
 
   // Waits for the sidebar to switch to the reveal's cwd; expanding a folder loads its children.
   // Declared after the cwd-change reset so a reveal arriving with a new cwd survives it.
@@ -1014,19 +1041,24 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     const root = normalizeFilePathSlashes(cwd).replace(/\/$/, "");
     if (!reveal || normalizeFilePathSlashes(reveal.cwd).replace(/\/$/, "") !== root) return;
     const path = normalizeFilePathSlashes(reveal.path);
+    if (listMode) {
+      setSearchQuery("");
+      if (path.startsWith(`${root}/`)) setRevealed({ path, nonce: reveal.nonce });
+      return;
+    }
     if (!path.startsWith(`${root}/`)) return;
     // Search results replace the tree: show the tree so the revealed row is on screen.
     setSearchQuery("");
     setExpandedPaths((previous) => {
       const next = new Set(previous);
-      for (let parent = getFileDirectory(path); parent.startsWith(`${root}/`) && parent.length > root.length + 1; parent = getFileDirectory(parent)) {
+      for (let parent = reveal.expandTarget ? path : getFileDirectory(path); parent.startsWith(`${root}/`) && parent.length > root.length + 1; parent = getFileDirectory(parent)) {
         next.add(parent);
       }
       rememberExpandedPaths(cwd, [...next]);
       return next;
     });
     setRevealed({ path, nonce: reveal.nonce });
-  }, [cwd, reveal]);
+  }, [cwd, reveal, listMode]);
 
   // A brief locate mark, not a selection: same 2 s as the viewer's quote reveal.
   useEffect(() => {
@@ -1421,7 +1453,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           ) : (
             // Keyed by the listing's cwd: the old tree keeps its rows while stale, the new one fades in.
             <div key={staleTree?.cwd ?? cwd} className="file-tree-roots" inert={staleTree ? true : undefined}>
-            {(staleTree?.roots ?? roots).map((node) => (
+            {sortFileTreeSiblings(staleTree?.roots ?? roots, nameDescending).map((node) => (
               <TreeNode
                 key={node.fullPath}
                 node={node}
@@ -1431,6 +1463,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                 onAtMention={onAtMention}
                 expandedPaths={staleExpanded ?? expandedPaths}
                 onToggleExpanded={handleToggleExpanded}
+                onOpenDirectory={onOpenDirectory}
                 refreshToken={refreshToken}
                 highlightedPaths={highlightedPaths}
                 dropTargetPath={dropTargetPath}
@@ -1440,6 +1473,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                 deleteMark={deleteMark}
                 revealed={revealed}
                 activePath={activePath}
+                nameDescending={nameDescending}
                 t={t}
               />
             ))}

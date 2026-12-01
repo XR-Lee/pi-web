@@ -5,6 +5,7 @@ import { createJiti } from "jiti";
 
 const { panelChangesScope, panelDockFor, panelViewCwd, panelDockToggleWidth, panelWorktreeFetchCwd, panelWorktreeInfo } = await createJiti(import.meta.url).import("../lib/panel-dock.ts");
 
+const { sortFileTreeSiblings } = await createJiti(import.meta.url).import("../lib/file-tree-sort.ts");
 const shell = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const explorer = await readFile(new URL("./FileExplorer.tsx", import.meta.url), "utf8");
 const panelViews = await readFile(new URL("./PanelViews.tsx", import.meta.url), "utf8");
@@ -16,6 +17,33 @@ test("only tree single clicks request previews; double clicks and diff rows pin"
   assert.match(shell, /handleOpenFile\(filePath, getFileName\(filePath\), \{ \.\.\.\(inside \? \{ modeHint: "diff" as const \} : \{\}\), cwd, sourceSessionId \}\)/);
   assert.match(shell, /preview: options\?\.preview/);
   assert.match(shell, /onPinTab=\{\(tabId\) => setFileTabs\(\(tabs\) => pinFileTab\(tabs, tabId\)\)\}/);
+});
+
+test("chat folder links switch to Files before opening any preview tab", () => {
+  const start = shell.indexOf("const handleOpenLinkedFile = useCallback(");
+  const body = shell.slice(start, shell.indexOf("}, [handleOpenFile, showInPanel]);", start));
+  assert.match(body, /fetch\(`\/api\/files\/\$\{encoded\}\?type=kind`/);
+  assert.match(body, /if \(isDirectory\) \{[\s\S]*?showInPanel\(root \?\? filePath, "files", filePath, true\);\s*return;\s*\}[\s\S]*handleOpenFile\(filePath, getFileName\(filePath\), \{ sourceSessionId, cwd, page \}\)/);
+  assert.match(explorer, /reveal\.expandTarget \? path : getFileDirectory\(path\)/);
+});
+
+test("file tree sorts each sibling group naturally with directories first in both directions", () => {
+  const entries = [
+    { name: "file10", isDir: false }, { name: "dir10", isDir: true },
+    { name: "file2", isDir: false }, { name: "dir2", isDir: true },
+  ];
+  assert.deepEqual(sortFileTreeSiblings(entries, false).map(({ name }) => name), ["dir2", "dir10", "file2", "file10"]);
+  assert.deepEqual(sortFileTreeSiblings(entries, true).map(({ name }) => name), ["dir10", "dir2", "file10", "file2"]);
+  assert.equal(entries[0].name, "file10");
+});
+
+test("list folders navigate instead of expanding, and Up is bounded by the current root", () => {
+  assert.match(explorer, /if \(onOpenDirectory\) onOpenDirectory\(node\.fullPath\);\s*else onToggleExpanded\(/);
+  assert.match(panelViews, /cwd=\{directory\}[\s\S]*?onOpenDirectory=\{listView \? openDirectory : undefined\}/);
+  assert.match(panelViews, /\{listView && directory !== cwd && \([\s\S]*?t\("files.parentFolder", \{ path: getRelativeFilePath\(directory, cwd\) \}\)[\s\S]*?className="file-toolbar-spacer"/);
+  assert.match(panelViews, /onClick=\{\(\) => openDirectory\(getFileDirectory\(directory\)\)\}/);
+  assert.match(panelViews, /directory: getRelativeFilePath\(path, cwd\) !== path \? path : cwd/);
+  assert.match(panelViews, /if \(location\.root !== cwd \|\| newReveal\)/);
 });
 
 test("an explicit diff open clears only a pending reveal for the same file", () => {

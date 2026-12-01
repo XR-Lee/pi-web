@@ -43,7 +43,7 @@ const IGNORED_NAMES = new Set([
 
 const IGNORED_SUFFIXES = [".pyc"];
 
-const FILE_REQUEST_TYPES = ["list", "read", "download", "meta", "preview", "watch"] as const;
+const FILE_REQUEST_TYPES = ["list", "read", "download", "meta", "preview", "watch", "kind"] as const;
 type FileRequestType = typeof FILE_REQUEST_TYPES[number];
 const FILE_REQUEST_TYPE_SET = new Set<string>(FILE_REQUEST_TYPES);
 const MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024;
@@ -288,9 +288,10 @@ export async function GET(
 
     const allowedRoots = await getAllowedFileRoots();
     const allowedByRoot = isFilePathAllowed(filePath, allowedRoots);
+    // A link may open a folder only if Files could list it, not via a session reference.
     const allowedBySessionReference =
       !allowedByRoot &&
-      type !== "list" &&
+      type !== "list" && type !== "kind" &&
       await isFilePathReferencedBySession(filePath, sessionId);
     if (!allowedByRoot && !allowedBySessionReference) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
@@ -311,6 +312,10 @@ export async function GET(
       && !isExistingFilePathAllowed(existingAuthorizationPath, allowedRoots)
     ) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
+
+    if (type === "kind") {
+      return NextResponse.json({ isDirectory: stat?.isDirectory() === true });
     }
 
     if (type === "read") {

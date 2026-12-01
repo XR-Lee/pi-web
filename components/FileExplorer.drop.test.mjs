@@ -33,10 +33,10 @@ function findNode(predicate) {
   return visit(source);
 }
 
-function fixture({ preflight = {}, response = { status: 200, data: { uploaded: ["a.txt"] } } } = {}) {
+function fixture({ listMode = false, preflight = {}, response = { status: 200, data: { uploaded: ["a.txt"] } } } = {}) {
   const state = { expanded: new Set(), requests: [], uploads: [], mentions: [], refreshes: 0 };
   const scope = {
-    cwd: "/project", prevCwdRef: { current: "/project" }, uploadBusy: false, pendingConflict: null, uploadLockRef: { current: false },
+    cwd: "/project", listMode, prevCwdRef: { current: "/project" }, uploadBusy: false, pendingConflict: null, uploadLockRef: { current: false },
     checkUploadSize, droppedItems, splitDroppedItems, uploadTopEntries, encodeFilePathForApi, joinFilePath, getRelativeFilePath, getFileDirectory,
     normalizeFilePathSlashes: (path) => path,
     TREE_ROW_DRAG: "application/x-pi-web-file-row",
@@ -138,6 +138,15 @@ for (const [label, directory] of [["nested folder row or its icon", "/project/sr
     assert.deepEqual(state.mentions, [[[directory ? "src/deep/a.txt" : "a.txt"], "/project"]]);
   });
 }
+
+test("a list drop targets the folder without expanding or remembering the tree", async () => {
+  const { state, scope } = fixture({ listMode: true });
+  scope.handleExplorerDrop(event("/project/src"));
+  await settle();
+  assert.deepEqual(state.uploads, [["/project/src", ["a.txt"], "error"]]);
+  assert.equal(state.refreshes, 1);
+  assert.equal(state.expanded.size, 0);
+});
 
 test("both preflight and upload-time conflicts preserve the directory for skip/overwrite retry", async () => {
   for (const preflightConflict of [true, false]) {
