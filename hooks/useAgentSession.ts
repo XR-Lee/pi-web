@@ -187,7 +187,8 @@ type NoticeAction =
 export type AgentPhase =
   | { kind: "waiting_model" }
   | { kind: "running_command" }
-  | { kind: "running_tools"; tools: { id: string; name: string }[] }
+  /** label: the header text from the call's arguments (a catch-all's title); absent after a handshake. */
+  | { kind: "running_tools"; tools: { id: string; name: string; label?: string }[] }
   | null;
 
 /** Phase of a busy agent at SSE handshake; the server lists tools already executing. */
@@ -1947,9 +1948,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setToolClocks((prev) => applyToolClockEvent(prev, event, now));
         const id = event.toolCallId as string;
         const name = event.toolName as string;
+        const label = toolPresentation(name, event.args as Record<string, unknown> | undefined).label;
         setAgentPhase((prev) => {
           const tools = prev?.kind === "running_tools" ? [...prev.tools] : [];
-          if (!tools.some((t) => t.id === id)) tools.push({ id, name });
+          // A reconnect replays the start after the handshake listed the tool without its label.
+          const at = tools.findIndex((t) => t.id === id);
+          if (at < 0) tools.push({ id, name, label });
+          else tools[at] = { ...tools[at], label };
           return { kind: "running_tools", tools };
         });
         break;

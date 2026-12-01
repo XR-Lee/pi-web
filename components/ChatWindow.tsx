@@ -701,8 +701,9 @@ function liveProcessSummary(
 ): string | null {
   if (isCompacting) return t("chat.compacting");
   if (phase?.kind === "running_tools") {
-    const name = phase.tools[phase.tools.length - 1]?.name ?? null;
-    return imageStepLabel(name, undefined, t) ?? (name && toolPresentation(name).label);
+    const tool = phase.tools[phase.tools.length - 1];
+    const name = tool?.name ?? null;
+    return imageStepLabel(name, undefined, t) ?? (name && (tool.label ?? toolPresentation(name).label));
   }
   const lastBlock = lastStreamingBlock(streamingMessage);
   if (lastBlock?.type === "thinking") return t("chat.thinking");

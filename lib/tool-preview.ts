@@ -1,5 +1,6 @@
 import type { ToolCallContent } from "./types";
 import { truncateText } from "./truncate-text";
+import { toolPresentation } from "./tool-names";
 
 function readable(value: unknown, separator = ", "): string | null {
   if (typeof value === "string") return value.trim() ? value : null;
@@ -31,11 +32,14 @@ export function getToolPreview(block: ToolCallContent, cwd?: string): { text: st
     const path = input[key];
     if (typeof path === "string" && path.trim()) return { text: path, path };
   }
-  const values = Object.values(input);
+  // A catch-all's label is its title and its kind is the icon: neither is repeated as the preview.
+  const title = block.toolName && toolPresentation(block.toolName, input).label === input.title ? input.title as string : undefined;
+  const values = Object.entries(input).filter(([key]) => !title || key !== "kind").map(([, value]) => value);
   for (const value of values) {
     const text = readable(value);
-    if (text) return { text: truncateText(text, 120) };
+    if (text && !(title && typeof value === "string" && title.includes(value.trim()))) return { text: truncateText(text, 120) };
   }
+  if (title) return { text: "" };
   let budget = 100;
   const nested = (value: unknown, depth = 0): string => {
     if (--budget < 0 || depth > 8) return "";

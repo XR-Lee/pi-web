@@ -4,6 +4,7 @@ import test from "node:test";
 import ts from "typescript";
 import { createJiti } from "jiti";
 const { applyToolClockEvent, endedToolClocks } = await createJiti(import.meta.url).import("../lib/tool-clock.ts");
+const { toolPresentation } = await createJiti(import.meta.url).import("../lib/tool-names.ts");
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const between = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
@@ -29,7 +30,7 @@ function uiHarness() {
     agentRunningRef: ref(false), setAgentRunning: noop, setAgentPhase: noop, setRetryInfo: noop, handshakePhase: noop,
     promptRunIdRef: ref(0),
     setToolClocks: (update) => { clocks = typeof update === "function" ? update(clocks) : update; },
-    applyToolClockEvent, endedToolClocks, setActiveToolResults: noop, onToolEnd: noop,
+    applyToolClockEvent, endedToolClocks, toolPresentation, setActiveToolResults: noop, onToolEnd: noop,
     pendingToolProgressRef: ref(new Map()),
   };
   const request = evaluate(between("  const handleExtensionUiRequest", "  const flushStreamDeltas"), bindings, "return handleExtensionUiRequest;");
@@ -322,3 +323,16 @@ for (const outcome of ["network", "http", "compacting", "children", "idle", "str
     assert.equal(f.bindings.closeEvents.mock.callCount(), 1, "only cleanup closes the stream");
   });
 }
+
+test("a running catch-all tool keeps its title as the live step label", () => {
+  const ui = uiHarness();
+  let phase = null;
+  ui.bindings.setAgentPhase = (update) => { phase = update(phase); };
+  ui.event({ type: "tool_execution_start", toolCallId: "a", toolName: "agy_tool", args: { title: "pi agent: review", kind: "other" } });
+  ui.event({ type: "tool_execution_start", toolCallId: "b", toolName: "bash", args: { command: "ls" } });
+  assert.deepEqual(phase.tools.map((tool) => tool.label), ["pi agent: review", "bash"]);
+  // reconnect: the handshake lists the tool without a label, then the start is replayed
+  phase = { kind: "running_tools", tools: [{ id: "a", name: "agy_tool" }] };
+  ui.event({ type: "tool_execution_start", toolCallId: "a", toolName: "agy_tool", args: { title: "pi agent: review", kind: "other" } });
+  assert.deepEqual(phase.tools, [{ id: "a", name: "agy_tool", label: "pi agent: review" }]);
+});
