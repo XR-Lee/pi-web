@@ -637,10 +637,11 @@ test("reconnects active shell output to its streaming tool call", () => {
   assert.match(updateSource, /setActiveToolResults/);
   assert.match(endSource, /setActiveToolResults[\s\S]*next\.delete\(id\)/);
   assert.match(chatWindowSource, /if \(!activeToolResults\.size\) return persistedToolResultsMap/);
-  assert.equal(
-    [...chatWindowSource.matchAll(/key="streaming-process-view"[\s\S]*?toolResults=\{liveToolResultsMap\}/g)].length,
-    2,
-  );
+  const renderer = chatWindowSource.slice(chatWindowSource.indexOf("const renderStreamingProcess ="), chatWindowSource.indexOf("const streamingTimeline ="));
+  assert.match(renderer, /toolResults=\{liveToolResultsMap\}/);
+  assert.ok(chatWindowSource.includes('renderStreamingProcess(streamingPlan.timeline, "streaming-process-view")'));
+  assert.ok(chatWindowSource.includes("{streamingTimeline}"));
+  assert.ok(chatWindowSource.includes("processViews.push(streamingTimeline)"));
 });
 
 test("one paint publishes the latest partial per tool without resurrecting ended calls", async () => {

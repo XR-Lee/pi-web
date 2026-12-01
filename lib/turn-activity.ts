@@ -1,6 +1,6 @@
 import { getImageGenerationResult, IMAGE_TOOL_NAME } from "./image-generation";
 import { thinkingDurationSeconds } from "./message-display";
-import { isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "./tool-names";
+import { isAgyDelegation, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "./tool-names";
 import type { AssistantMessage, ToolResultMessage } from "./types";
 
 export interface TurnActivity {
@@ -60,7 +60,7 @@ export function summarizeTurnActivity(
     if (EXPLORE_TOOLS.has(name)) activity.explored = true;
     else if (WEB_TOOLS.has(name)) activity.researched = true;
     // A bridge's start call (pi-agy-acp's agy_tool) carries the run's card details instead of the name.
-    else if (name === "Agent" || (!SKIP_TOOLS.has(name) && (result.details as { kind?: unknown } | undefined)?.kind === "pi-web-subagent")) activity.subagents += 1;
+    else if (name === "Agent" || isAgyDelegation(block.toolName, result) || (!SKIP_TOOLS.has(name) && (result.details as { kind?: unknown } | undefined)?.kind === "pi-web-subagent")) activity.subagents += 1;
     else if (name === IMAGE_TOOL_NAME) { if (getImageGenerationResult(result.details)) activity.images += 1; }
     // By the call's own name: only those are listed as written files. A catch-all's move or delete is not.
     else if (!SKIP_TOOLS.has(name) && !isWriteToolName(block.toolName) && !isEditToolName(block.toolName) && !isApplyPatchToolName(block.toolName)) activity.tools += 1;

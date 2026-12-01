@@ -27,7 +27,7 @@ import { formatMessageCost, getAssistantErrorMessage, getThinkingPreview, thinki
 import { parseUnifiedPatch, unifiedDiffRows, type SplitDiffCell, type SplitDiffFile } from "@/lib/patch";
 import { editPreview } from "@/lib/edit-preview";
 import { parseApplyPatch } from "@/lib/apply-patch";
-import { displayToolName, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
+import { displayToolName, isAgyDelegation, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
 import { resolveLocalFilePath } from "@/lib/file-links";
 import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import { isThinkingExpandedByDefault, THINKING_EXPANDED_EVENT } from "@/lib/thinking-expansion-preference";
@@ -1425,7 +1425,9 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
     : undefined;
   const imageKind = imageToolDisplayKind(block.toolName, block.input, result?.details);
   const presentation = toolPresentation(block.toolName, block.input);
-  const toolLabel = label ?? (imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
+  const delegated = isAgyDelegation(block.toolName, result);
+  const task = delegated && typeof block.input?.task === "string" ? block.input.task : undefined;
+  const toolLabel = label ?? (delegated ? t("subagent.agyDelegated", { role: presentation.label.replace(/^agy subagent: /, "") }) : imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
   const resultDiff = result && !result.isError ? getResultDiff(result) : null;
 
   // Result display
@@ -1454,7 +1456,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           onClick={() => setExpanded((v) => !v)}
         >
           <div className="step-icon" style={isError ? { color: "var(--danger)" } : undefined}>
-            <ToolIcon toolName={subagent ? "Agent" : presentation.as} isError={isError} size={12} />
+            <ToolIcon toolName={subagent || delegated ? "Agent" : presentation.as} isError={isError} size={12} />
           </div>
           <span className="step-label" title={labelTitle ?? (presentation.label === block.toolName ? undefined : block.toolName)}>
             {toolLabel}
@@ -1465,7 +1467,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           ) : previewPath ? (
             <ToolPathPreview path={previewPath} cwd={cwd} />
           ) : (
-            <span className="step-preview">{preview.text}</span>
+            <span className="step-preview">{task?.slice(0, 120) ?? preview.text}</span>
           )}
           {headerExtra}
         </button>
@@ -1519,7 +1521,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {/* ── Expanded: input args ── */}
       {expanded && (isStreamingInput || !isEditTool || (!result && !notRun && !pendingDiff)) && !isApplyPatchTool && (
         writtenText === null && shellCommand === undefined && codemodeCode === undefined
-          ? <ToolArguments input={fieldInput} fallback={inputStr} />
+          ? <ToolArguments input={task ? { [t("subagent.delegatedTask")]: task } : fieldInput} fallback={inputStr} />
           : <pre
           className="step-body"
           style={{

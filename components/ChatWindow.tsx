@@ -2,6 +2,7 @@
 import { GeneratedImageResult, PendingGeneratedImage } from "./GeneratedImageResult";
 import { ImageGenerationDialog } from "./ImageGenerationDialog";
 import { toolPresentation } from "@/lib/tool-names";
+import { AGY_TODO_TOOL, splitAgyTodo, type AgyTodoPlan } from "@/lib/agy-todo";
 import { encodeFilePathForApi, getFileName, joinFilePath } from "@/lib/file-paths";
 import { getImageGenerationResult, imageToolDisplayKind, IMAGE_RESULT_TYPE, type ImageConfigView, type ImageGenerationRequest, type ImageGenerationResult } from "@/lib/image-generation";
 import type { AttachedImage, Base64ImageAttachment } from "@/lib/image-attachments";
@@ -703,11 +704,13 @@ function liveProcessSummary(
   if (phase?.kind === "running_tools") {
     const tool = phase.tools[phase.tools.length - 1];
     const name = tool?.name ?? null;
+    if (name === AGY_TODO_TOOL) return t("chat.plan");
     return imageStepLabel(name, undefined, t) ?? (name && (tool.label ?? toolPresentation(name).label));
   }
   const lastBlock = lastStreamingBlock(streamingMessage);
   if (lastBlock?.type === "thinking") return t("chat.thinking");
   if (lastBlock?.type === "toolCall") {
+    if (lastBlock.toolName === AGY_TODO_TOOL) return t("chat.plan");
     return imageStepLabel(lastBlock.toolName, lastBlock.input, t) ?? (lastBlock.toolName ? toolPresentation(lastBlock.toolName, lastBlock.input).label : null);
   }
   return null;
@@ -725,6 +728,7 @@ type ChatGroup = MessageSlot | { kind: "live"; firstIdx: number; startedAt?: num
   kind: "process"; firstIdx: number; boundaryIdx: number; endIdx: number; finalAssistantIdx: number;
   processStartIdx: number; processRefIdx?: number; turnStartTime?: number; processDurationSeconds?: number;
   processMessages: MessageSlot[]; processToolCount: number; revealProcess: boolean; steered: boolean; isLiveTail: boolean;
+  plan?: AgyTodoPlan; planSnapshots: MessageSlot[]; revealSnapshotEntryId?: string;
 };
 
 function latchedLiveProcessSummary(
@@ -816,6 +820,10 @@ function ProcessDetailsGroup({
   activeStepSummary = null,
   isStreaming = false,
   activityLabel = null,
+  plan,
+  snapshots,
+  revealSnapshotEntryId,
+  isCompacting = false,
   children,
   t,
 }: {
@@ -824,6 +832,10 @@ function ProcessDetailsGroup({
   /** Only for turns without a final answer; answered turns show it in the footer. */
   durationSeconds?: number;
   activityLabel?: string | null;
+  plan?: AgyTodoPlan;
+  snapshots?: ReactNode;
+  revealSnapshotEntryId?: string;
+  isCompacting?: boolean;
   startTime?: number;
   defaultExpanded?: boolean;
   reveal?: boolean;
@@ -835,6 +847,7 @@ function ProcessDetailsGroup({
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const scrollBoxRef = useRef<HTMLDivElement>(null);
+  const snapshotsRef = useRef<HTMLDetailsElement>(null);
   const userScrolledUpRef = useRef(false);
   const userToggledRef = useRef(false);
 
@@ -844,6 +857,11 @@ function ProcessDetailsGroup({
   }, [defaultExpanded]);
 
   const isPanelOpen = expanded || reveal;
+  const hasPlan = plan !== undefined;
+  const step = plan?.current;
+  const planLabel = !isPanelOpen && !isCompacting && plan
+    ? !step ? t("chat.planEmpty") : step.status === "unknown" ? step.content : `${t(`chat.planStatus.${step.status}`)} · ${step.content}`
+    : null;
   // A step is a tool call; thinking and notes are shown but not counted.
   const stepsUnit = t(toolCallCount === 1 ? "chat.step" : "chat.steps");
   const formattedDuration = durationSeconds !== undefined && durationSeconds > 0 ? formatDuration(durationSeconds, t) : null;
@@ -853,7 +871,11 @@ function ProcessDetailsGroup({
       : t("chat.workedFor", { duration: formattedDuration }))
     : (toolCallCount > 0 ? `${toolCallCount} ${stepsUnit}` : t("chat.processDetails")));
 
-  // Automatically keep scrolled to the latest step on mount/update unless user scrolled up
+  const settledLabel = planLabel
+    ? (formattedDuration ? `${planLabel} · ${formattedDuration}` : planLabel)
+    : stepsLabel;
+
+  // Follow the live timeline unless a plan is pinned at the top or the user is reading.
   useLayoutEffect(() => {
     if (!isPanelOpen) {
       userScrolledUpRef.current = false;
@@ -862,14 +884,26 @@ function ProcessDetailsGroup({
     const box = scrollBoxRef.current;
     if (!box || userScrolledUpRef.current) return;
     if (box.scrollHeight <= box.clientHeight + 1) return;
-    box.scrollTop = box.scrollHeight;
-  }, [isPanelOpen, messageCount, toolCallCount]);
+    box.scrollTop = hasPlan ? 0 : box.scrollHeight;
+  }, [isPanelOpen, messageCount, toolCallCount, hasPlan]);
+
+  useLayoutEffect(() => {
+    const history = snapshotsRef.current;
+    const box = scrollBoxRef.current;
+    if (!history || !box || !revealSnapshotEntryId) return;
+    history.open = true;
+    const target = history.querySelector(`[data-entry-id="${CSS.escape(revealSnapshotEntryId)}"]`);
+    if (target) {
+      userScrolledUpRef.current = true;
+      box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    }
+  }, [isPanelOpen, revealSnapshotEntryId]);
 
   const handleBoxScroll = () => {
     const box = scrollBoxRef.current;
     if (!box) return;
     const isNearBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-    userScrolledUpRef.current = !isNearBottom;
+    userScrolledUpRef.current = hasPlan ? box.scrollTop > 0 : !isNearBottom;
   };
 
   return (
@@ -918,15 +952,15 @@ function ProcessDetailsGroup({
               }}
             >
               {startTime && <span style={{ color: "var(--text-dim)" }}>·</span>}
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {activeStepSummary || t("chat.thinking")}
+              <span title={planLabel ?? undefined} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.35 }}>
+                {planLabel || activeStepSummary || t("chat.thinking")}
               </span>
             </span>
           </>
         ) : (
           <span
             data-summary-label=""
-            title={activityLabel ?? undefined}
+            title={planLabel ?? activityLabel ?? undefined}
             style={{
               minWidth: 0,
               overflow: "hidden",
@@ -938,7 +972,7 @@ function ProcessDetailsGroup({
               transition: "color var(--motion-fast)",
             }}
           >
-            {stepsLabel}
+            {settledLabel}
           </span>
         )}
         <svg
@@ -980,7 +1014,27 @@ function ProcessDetailsGroup({
             overflowAnchor: "none",
           }}
         >
+          {plan && (
+            <section aria-label={t("chat.plan")} className="mb-1 rounded-[var(--ui-radius-md)] bg-bg-subtle px-2 py-1 text-[12px] leading-[1.4] text-text [font-family:var(--font-ui)]">
+              <div>{t("chat.plan")}</div>
+              {plan.steps.length ? (
+                <ol className="list-decimal pl-5">
+                  {plan.steps.map((step, index) => (
+                    <li key={index} aria-current={step === plan.current && step.status !== "completed" ? "step" : undefined} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {step.content}{step.status !== "unknown" && <span className="text-text-muted"> · {t(`chat.planStatus.${step.status}`)}</span>}
+                    </li>
+                  ))}
+                </ol>
+              ) : <div className="text-text-muted">{t("chat.planEmpty")}</div>}
+            </section>
+          )}
           {children}
+          {snapshots && (
+            <details ref={snapshotsRef}>
+              <summary className="cursor-pointer text-[11px] leading-[var(--ui-row-height)] text-text-muted [font-family:var(--font-ui)]">{t("chat.planSnapshots")}</summary>
+              {snapshots}
+            </details>
+          )}
         </div>
       )}
     </div>
@@ -1886,6 +1940,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     ? partitionAssistantMessage(streamingAssistant, { isStreaming: true })
     : { processMessage: null, answerMessage: null };
 
+  const streamingPlan = streamingParts.processMessage ? splitAgyTodo(streamingParts.processMessage, liveToolResultsMap) : null;
+
   const locateEntryId = resolveActiveLocateEntryId({
     outline: pendingOutlineJump
       ? { entryId: pendingOutlineJump.entryId, aborted: pendingOutlineJump.signal.aborted }
@@ -1966,6 +2022,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       const processEndIdx = finalAssistantIdx >= 0 ? finalAssistantIdx : endIdx - 1;
 
       const processMessages: MessageSlot[] = [];
+      const planSnapshots: MessageSlot[] = [];
+      let plan: AgyTodoPlan | undefined;
+      let revealSnapshotEntryId: string | undefined;
       const processEntryIds: string[] = [];
       const promotedAnswers: { idx: number; message: AssistantMessage }[] = [];
       let processToolCount = 0;
@@ -2017,13 +2076,18 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           && (!searchBlock || pendingSearchScroll?.entryId !== locateEntryId || blocks.includes(searchBlock)),
         );
         if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
-        processMessages.push({ idx: processIdx, options: {
-          attachRef: false,
-          keyPrefix: "process",
-          messageOverride: message,
-          isTurnEnd: false,
-          isProcess: true,
-        } });
+        const split = splitAgyTodo(message, persistedToolResultsMap);
+        if (split.timeline) {
+          processMessages.push({ idx: processIdx, options: { attachRef: false, keyPrefix: "process", messageOverride: split.timeline, isProcess: true } });
+        }
+        if (split.history) {
+          plan = split.plan;
+          planSnapshots.push({ idx: processIdx, options: { attachRef: false, keyPrefix: "plan-snapshot", messageOverride: split.history, isProcess: true } });
+          if (locateEntryId && entryIds[processIdx] === locateEntryId
+            && (!split.timeline || split.history.content.some((block) => block === searchBlock))) {
+            revealSnapshotEntryId = locateEntryId;
+          }
+        }
       }
       // A run cut by a steering message ends mid tool use with the steer as the next group;
       // it gets the same footer as a stopped turn instead of a bare header.
@@ -2041,10 +2105,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         ? boundary.startedAt
         : processStartTime;
       const processDurationSeconds = elapsedProcessSeconds(turnStartTime ?? processStartTime, processEndTime);
-      if (processMessages.length || (isLiveTail && hasStreamingProcess)) {
+      if (processMessages.length || planSnapshots.length || (isLiveTail && hasStreamingProcess)) {
         markOutlineTarget(processEntryIds);
         groups.push({ kind: "process", firstIdx, boundaryIdx, endIdx, finalAssistantIdx, processStartIdx,
-          processRefIdx, turnStartTime, processDurationSeconds, processMessages, processToolCount, revealProcess, steered, isLiveTail });
+          processRefIdx, turnStartTime, processDurationSeconds, processMessages, processToolCount, revealProcess, steered, isLiveTail,
+          plan, planSnapshots, revealSnapshotEntryId });
       }
       for (let imageIdx = firstIdx; imageIdx <= processEndIdx; imageIdx++) {
         const imageMessage = messages[imageIdx];
@@ -2103,7 +2168,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     return { groups, lastBoundaryIdx, visibleRefIndexByMessage, outlineTargetIndex };
   }, [messages, groupBoundaries, questionState.cardAnswerIndexes, entryIds, completedAssistantParts, locateEntryId,
     sessionBusy, streamState.isStreaming, hasStreamingProcess, pendingSearchScroll?.entryId, searchBlock,
-    writtenFilesByAssistantIndex, routinesByAssistantIndex]);
+    writtenFilesByAssistantIndex, routinesByAssistantIndex, persistedToolResultsMap]);
 
   const wasFocusedPaneRef = useRef(isFocusedPane);
   useLayoutEffect(() => {
@@ -2546,6 +2611,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 );
               };
 
+              const renderStreamingProcess = (message: AssistantMessage, key: string) => (
+                <MessageView
+                  key={key}
+                  message={message}
+                  isStreaming
+                  isProcess
+                  toolResults={liveToolResultsMap}
+                  questionAnswers={questionState.answers}
+                  activeQuestionId={questionState.activeQuestionId}
+                  onAnswer={handleChatSend}
+                  cwd={messageCwd}
+                  onOpenFile={openFileFromSession}
+                  onOpenSession={onOpenSession}
+                />
+              );
+              const streamingTimeline = streamingPlan?.timeline && renderStreamingProcess(streamingPlan.timeline, "streaming-process-view");
+              const streamingSnapshot = streamingPlan?.history && renderStreamingProcess(streamingPlan.history, "streaming-plan-snapshot");
+
               const renderGroup = (group: ChatGroup) => {
                 if (!("kind" in group)) return renderMessage(group.idx, group.options);
                 const { firstIdx } = group;
@@ -2568,6 +2651,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                         startTime={turnStartTime}
                         defaultExpanded
                         isMobile={isMobile}
+                        plan={streamingPlan?.plan}
+                        snapshots={streamingSnapshot}
+                        isCompacting={isCompacting}
                         activeStepSummary={latchedLiveProcessSummary(
                           liveProcessSummary(streamingParts.processMessage, agentPhase, t, isCompacting),
                           liveProcessActive,
@@ -2578,19 +2664,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                         isStreaming={liveProcessActive}
                         t={t}
                       >
-                        <MessageView
-                          key="streaming-process-view"
-                          message={streamingParts.processMessage}
-                          isStreaming
-                          isProcess
-                          toolResults={liveToolResultsMap}
-                          questionAnswers={questionState.answers}
-                          activeQuestionId={questionState.activeQuestionId}
-                          onAnswer={handleChatSend}
-                          cwd={messageCwd}
-                          onOpenFile={openFileFromSession}
-                          onOpenSession={onOpenSession}
-                        />
+                        {streamingTimeline}
                       </ProcessDetailsGroup>
                     </div>
                   );
@@ -2600,23 +2674,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 const finalAnswerMessage = completedAssistantParts[finalAssistantIdx]?.answerMessage;
                 let processToolCount = group.processToolCount;
                 const processViews = processMessages.map(({ idx, options }) => renderMessage(idx, options));
+                const snapshots = group.planSnapshots.map(({ idx, options }) => renderMessage(idx, options));
                 if (isLiveTail && streamingParts.processMessage) {
                   processToolCount += countToolCallBlocks(streamingParts.processMessage.content ?? []);
-                  processViews.push(
-                    <MessageView
-                      key="streaming-process-view"
-                      message={streamingParts.processMessage}
-                      isStreaming
-                      isProcess
-                      toolResults={liveToolResultsMap}
-                      questionAnswers={questionState.answers}
-                      activeQuestionId={questionState.activeQuestionId}
-                      onAnswer={handleChatSend}
-                      cwd={messageCwd}
-                      onOpenFile={openFileFromSession}
-                      onOpenSession={onOpenSession}
-                    />
-                  );
+                  if (streamingTimeline) processViews.push(streamingTimeline);
+                  if (streamingSnapshot) snapshots.push(streamingSnapshot);
                 }
 
                 const hasLiveAnswer = Boolean(finalAnswerMessage || streamingParts.answerMessage);
@@ -2671,6 +2733,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                       defaultExpanded={!finalAnswerMessage && endIdx === messages.length}
                       reveal={revealProcess}
                       isMobile={isMobile}
+                      plan={(isLiveTail ? streamingPlan?.plan : undefined) ?? group.plan}
+                      snapshots={snapshots.length > 0 ? snapshots : undefined}
+                      revealSnapshotEntryId={group.revealSnapshotEntryId}
+                      isCompacting={isLiveTail && isCompacting}
                       activeStepSummary={activeStepSummary}
                       isStreaming={liveProcessActive}
                       t={t}

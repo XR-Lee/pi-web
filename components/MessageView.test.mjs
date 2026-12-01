@@ -537,6 +537,16 @@ test("renders subagents as standard tool calls with only an extra session button
   assert.doesNotMatch(ordinaryHtml, /Open sub-agent session/);
 });
 
+test("agy's built-in delegation names the role and shows the task without a child-session link", () => {
+  const block = { type: "toolCall", toolCallId: "delegate", toolName: "agy_tool", input: { title: "agy subagent: Researcher", task: "Check the parser", type: "research" } };
+  const result = { role: "toolResult", content: [], details: { agy: { name: "invoke_subagent", status: "completed" } } };
+  const render = (props = {}) => renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, { block, result, defaultExpanded: true, onOpenSession() {}, ...props })));
+  assert.match(render(), /Delegated to Researcher/);
+  assert.match(render(), /Check the parser/);
+  assert.doesNotMatch(render(), /Open sub-agent session/);
+  assert.doesNotMatch(render({ result: { ...result, isError: true } }), /Delegated to/);
+});
+
 test("agy command headers keep the original tool name on hover without a source badge", () => {
   const html = renderMessage({ role: "assistant", content: [{ type: "toolCall", toolCallId: "cmd", toolName: "agy_bash", input: { command: "ls" } }] });
   assert.match(html, /title="agy_bash">bash</);

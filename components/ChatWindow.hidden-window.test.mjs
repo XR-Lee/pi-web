@@ -11,6 +11,7 @@ const display = await jiti.import("../lib/message-display.ts");
 const lazy = await jiti.import("../lib/chat-lazy-load.ts");
 const outline = await jiti.import("../lib/chat-outline-jump.ts");
 const modelTiming = await jiti.import("../lib/model-timing.ts");
+const agyTodo = await jiti.import("../lib/agy-todo.ts");
 const file = ts.createSourceFile("ChatWindow.tsx", readFileSync(new URL("./ChatWindow.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 function find(node, predicate) {
   if (predicate(node)) return node;
@@ -23,7 +24,7 @@ const renderBody = find(file, (node) => ts.isArrowFunction(node) && ts.isBlock(n
 assert.ok(renderBody);
 const helpers = ["hasFinalAssistantAnswer", "findFinalAssistantIndex", "elapsedProcessSeconds", "isLiveProcessActivity", "lastStreamingBlock", "latchedLiveProcessSummary", "liveProcessSummary", "formatTurnActivity"]
   .map((name) => find(file, (node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join("\n");
-const groupPlan = file.text.slice(file.text.indexOf("  const locateEntryId ="), file.text.indexOf("  const wasFocusedPaneRef"));
+const groupPlan = file.text.slice(file.text.indexOf("  const streamingPlan ="), file.text.indexOf("  const wasFocusedPaneRef"));
 const code = ts.transpileModule(`${helpers}\n${groupPlan}\nreturn (${renderBody.getText(file)})();`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
 }).outputText;
@@ -32,7 +33,7 @@ function render(messages, locate = null, overrides = {}) {
   const entryIds = messages.map((_, index) => `entry-${index}`);
   const mountedRangeRef = { current: null };
   const scope = {
-    React, useMemo: (build) => build(), searchBlock: null, ...display, ...lazy, ...outline, ...modelTiming, messages, entryIds, messageKeys: entryIds, mountedRangeRef,
+    React, useMemo: (build) => build(), searchBlock: null, ...display, ...lazy, ...outline, ...modelTiming, ...agyTodo, messages, entryIds, messageKeys: entryIds, mountedRangeRef,
     // Leaf presentation is intentionally simple; grouping and slicing are real.
     groupBoundaries: display.getMessageGroupBoundaries(messages, { openTail: Boolean(overrides.agentRunning || overrides.streamState?.isStreaming) }),
     MessageView: ({ message, turnDurationSeconds }) => React.createElement("p", { "data-duration": turnDurationSeconds }, message.role === "bashExecution" ? `SHELL:${message.command}` : typeof message.content === "string" ? message.content : (message.content ?? []).map((block) => block.text ?? (block.toolName === "ask_user" ? block.input?.question : "") ?? "").join("")),
@@ -149,6 +150,31 @@ test("hidden-only wakeups have no visible row or ref and open their own streamin
   assert.match(html, /ANSWER[\s\S]*<section>/);
   assert.doesNotMatch(html, /HIDDEN|data-entry-id="entry-2"/);
   assert.deepEqual(range, { startIndex: 0, endIndex: 3, totalCount: 3 });
+});
+
+test("completed and live turns prefer their own latest plan and retain command and snapshot order", () => {
+  const toolBatch = (...content) => ({ role: "assistant", stopReason: "toolUse", content });
+  const todo = (id, content) => ({ type: "toolCall", toolCallId: id, toolName: "agy_todo", input: { entries: [{ content, status: "in_progress" }] } });
+  const command = (id) => ({ type: "toolCall", toolCallId: id, toolName: "agy_bash", input: { command: id } });
+  const liveMessage = toolBatch(todo("snapshot-4", "Live step"));
+  const plans = [];
+  const { html } = render([
+    user, toolBatch(todo("snapshot-1", "Old step"), command("command-1")),
+    toolBatch(command("command-2"), todo("snapshot-2", "Settled step")), answer,
+    user, toolBatch(todo("snapshot-3", "Previous live step")),
+  ], "entry-5", {
+    sessionBusy: true, streamState: { isStreaming: true }, streamingAssistant: liveMessage,
+    streamingParts: display.partitionAssistantMessage(liveMessage, { isStreaming: true }),
+    MessageView: ({ message }) => React.createElement("p", null, Array.isArray(message.content)
+      ? message.content.map((block) => block.toolCallId ?? block.text).join(" ") : message.content),
+    ProcessDetailsGroup: ({ plan, snapshots, revealSnapshotEntryId, children }) => {
+      plans.push({ step: plan.current.content, revealSnapshotEntryId });
+      return React.createElement("section", null, children, React.createElement("details", null, snapshots));
+    },
+  });
+  assert.deepEqual(plans, [{ step: "Settled step", revealSnapshotEntryId: undefined }, { step: "Live step", revealSnapshotEntryId: "entry-5" }]);
+  assert.match(html, /command-1[\s\S]*command-2[\s\S]*<details>[\s\S]*snapshot-1[\s\S]*snapshot-2[\s\S]*<\/details>[\s\S]*ANSWER/);
+  assert.match(html, /ANSWER[\s\S]*<details>[\s\S]*snapshot-3[\s\S]*snapshot-4[\s\S]*<\/details>/);
 });
 
 test("ordinary no-answer turns skip hidden slots and preserve ids and locate-window bookkeeping", () => {

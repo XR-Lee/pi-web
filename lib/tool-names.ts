@@ -47,6 +47,12 @@ const MIRRORED_BUILTINS = new Set(["bash", "read", "edit", "write"]);
 // ACP tool kinds → the closest built-in glyph (ToolIcon matches "search"/"fetch" itself).
 const ACP_KIND_AS: Record<string, string> = { read: "read", edit: "edit", delete: "edit", move: "edit", search: "search", fetch: "fetch", execute: "bash" };
 
+/** A completed invoke_subagent call acknowledges dispatch, not completion of the child. */
+export function isAgyDelegation(toolName: string, result?: { details?: unknown; isError?: boolean }): boolean {
+  const agy = (result?.details as { agy?: { name?: string; status?: string } } | undefined)?.agy;
+  return toolName === "agy_tool" && !result?.isError && agy?.name === "invoke_subagent" && agy.status === "completed";
+}
+
 export interface ToolPresentation {
   label: string;
   /** Namespace shown as a tag, e.g. the agent a bridge extension replays. */

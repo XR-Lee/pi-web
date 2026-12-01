@@ -89,9 +89,20 @@ test("uses a visual placeholder instead of textual agent phase rows", () => {
 
 test("streams process blocks inside steps and answer blocks outside", () => {
   assert.match(source, /partitionAssistantMessage\(/);
-  assert.match(source, /message=\{streamingParts\.processMessage\}/);
+  assert.match(source, /streamingParts\.processMessage \? splitAgyTodo\(streamingParts\.processMessage, liveToolResultsMap\)/);
+  assert.match(source, /renderStreamingProcess\(streamingPlan\.timeline, "streaming-process-view"\)/);
+  assert.match(source, /\{streamingTimeline\}/);
   assert.match(source, /message=\{streamingParts\.answerMessage\}/);
   assert.doesNotMatch(source, /isStreamingProcess && streamState\.streamingMessage/);
+});
+
+test("prioritizes the latest plan per process group and discloses its original snapshots", () => {
+  assert.match(source, /splitAgyTodo\(message, persistedToolResultsMap\)/);
+  assert.match(source, /plan=\{\(isLiveTail \? streamingPlan\?\.plan : undefined\) \?\? group\.plan\}/);
+  assert.match(source, /const planLabel = !isPanelOpen && !isCompacting && plan/);
+  assert.match(source, /planLabel \|\| activeStepSummary/);
+  assert.match(source, /\{settledLabel\}/);
+  assert.match(source, /<details ref=\{snapshotsRef\}>[\s\S]*?\{snapshots\}/);
 });
 
 test("keeps completed turn projections stable while only the streaming tail changes", () => {
