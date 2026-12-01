@@ -6,6 +6,9 @@
  * accepts the common decorated forms.
  */
 
+import type { TranslationParams } from "./i18n/types";
+import type { ToolResultMessage } from "./types";
+
 export function isWriteToolName(toolName: string): boolean {
   const name = toolName.toLowerCase();
   return name === "write" ||
@@ -47,10 +50,36 @@ const MIRRORED_BUILTINS = new Set(["bash", "read", "edit", "write"]);
 // ACP tool kinds → the closest built-in glyph (ToolIcon matches "search"/"fetch" itself).
 const ACP_KIND_AS: Record<string, string> = { read: "read", edit: "edit", delete: "edit", move: "edit", search: "search", fetch: "fetch", execute: "bash" };
 
+type ToolOutcome = Pick<ToolResultMessage, "details" | "isError">;
+
+function agyDetails(result?: ToolOutcome) {
+  return (result?.details as { agy?: { name?: string; status?: string } } | undefined)?.agy;
+}
+
 /** A completed invoke_subagent call acknowledges dispatch, not completion of the child. */
-export function isAgyDelegation(toolName: string, result?: { details?: unknown; isError?: boolean }): boolean {
-  const agy = (result?.details as { agy?: { name?: string; status?: string } } | undefined)?.agy;
+export function isAgyDelegation(toolName: string, result?: ToolOutcome): boolean {
+  const agy = agyDetails(result);
   return toolName === "agy_tool" && !result?.isError && agy?.name === "invoke_subagent" && agy.status === "completed";
+}
+
+export function agyDelegationLabel(
+  toolName: string,
+  title: unknown,
+  result: ToolOutcome | undefined,
+  t: (key: string, params?: TranslationParams) => string,
+): string | null {
+  if (toolName !== "agy_tool") return null;
+  // Before the result arrives, the mirror call identifies delegation by its title.
+  const prefix = "agy subagent: ";
+  const hasTitle = typeof title === "string" && title.startsWith(prefix);
+  const name = agyDetails(result)?.name;
+  if (name ? name !== "invoke_subagent" : !hasTitle) return null;
+  const role = hasTitle ? title.slice(prefix.length).trim() : "";
+  const acknowledged = isAgyDelegation(toolName, result);
+  if (!role || role === "task") {
+    return t(acknowledged ? "subagent.agyDelegatedUnknown" : "subagent.agyDelegation");
+  }
+  return t(acknowledged ? "subagent.agyDelegated" : "subagent.agyDelegationRole", { role });
 }
 
 export interface ToolPresentation {

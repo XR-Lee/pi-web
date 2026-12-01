@@ -1,7 +1,7 @@
 "use client";
 import { GeneratedImageResult, PendingGeneratedImage } from "./GeneratedImageResult";
 import { ImageGenerationDialog } from "./ImageGenerationDialog";
-import { toolPresentation } from "@/lib/tool-names";
+import { agyDelegationLabel, toolPresentation } from "@/lib/tool-names";
 import { AGY_TODO_TOOL, splitAgyTodo, type AgyTodoPlan } from "@/lib/agy-todo";
 import { encodeFilePathForApi, getFileName, joinFilePath } from "@/lib/file-paths";
 import { getImageGenerationResult, imageToolDisplayKind, IMAGE_RESULT_TYPE, type ImageConfigView, type ImageGenerationRequest, type ImageGenerationResult } from "@/lib/image-generation";
@@ -697,23 +697,38 @@ function imageStepLabel(name: string | null | undefined, args: unknown, t: (key:
 function liveProcessSummary(
   streamingMessage: AssistantMessage | null,
   phase: AgentPhase,
+  toolResults: ReadonlyMap<string, ToolResultMessage>,
   t: (key: string, params?: Record<string, string | number>) => string,
   isCompacting = false,
+  persistedProcess?: AssistantMessage | null,
 ): string | null {
   if (isCompacting) return t("chat.compacting");
   if (phase?.kind === "running_tools") {
-    const tool = phase.tools[phase.tools.length - 1];
-    const name = tool?.name ?? null;
-    if (name === AGY_TODO_TOOL) return t("chat.plan");
-    return imageStepLabel(name, undefined, t) ?? (name && (tool.label ?? toolPresentation(name).label));
+    const tool = phase.tools.at(-1);
+    if (!tool?.name) return null;
+    if (tool.name === AGY_TODO_TOOL) return t("chat.plan");
+    if (tool.name === "agy_tool") {
+      const matchesTool = (block: AssistantContentBlock) => block.type === "toolCall" && block.toolCallId === tool.id;
+      const call = streamingMessage?.content.find(matchesTool) ?? persistedProcess?.content.find(matchesTool);
+      const title = (call?.type === "toolCall" ? call.input?.title : undefined) ?? tool.label;
+      const delegation = agyDelegationLabel(tool.name, title, toolResults.get(tool.id), t);
+      if (delegation) return delegation;
+    }
+    return imageStepLabel(tool.name, undefined, t) ?? tool.label ?? toolPresentation(tool.name).label;
   }
   const lastBlock = lastStreamingBlock(streamingMessage);
   if (lastBlock?.type === "thinking") return t("chat.thinking");
   if (lastBlock?.type === "toolCall") {
     if (lastBlock.toolName === AGY_TODO_TOOL) return t("chat.plan");
-    return imageStepLabel(lastBlock.toolName, lastBlock.input, t) ?? (lastBlock.toolName ? toolPresentation(lastBlock.toolName, lastBlock.input).label : null);
+    return agyDelegationLabel(lastBlock.toolName, lastBlock.input?.title, toolResults.get(lastBlock.toolCallId), t)
+      ?? imageStepLabel(lastBlock.toolName, lastBlock.input, t)
+      ?? (lastBlock.toolName ? toolPresentation(lastBlock.toolName, lastBlock.input).label : null);
   }
-  return null;
+  // The call moves to the transcript before its dispatch acknowledgement arrives.
+  const lastPersistedBlock = !lastBlock ? lastStreamingBlock(persistedProcess) : undefined;
+  return lastPersistedBlock?.type === "toolCall"
+    ? agyDelegationLabel(lastPersistedBlock.toolName, lastPersistedBlock.input?.title, toolResults.get(lastPersistedBlock.toolCallId), t)
+    : null;
 }
 
 type MessageSlot = {
@@ -859,7 +874,7 @@ function ProcessDetailsGroup({
   const isPanelOpen = expanded || reveal;
   const hasPlan = plan !== undefined;
   const step = plan?.current;
-  const planLabel = !isPanelOpen && !isCompacting && plan
+  const planLabel = isStreaming && !isPanelOpen && !isCompacting && plan
     ? !step ? t("chat.planEmpty") : step.status === "unknown" ? step.content : `${t(`chat.planStatus.${step.status}`)} · ${step.content}`
     : null;
   // A step is a tool call; thinking and notes are shown but not counted.
@@ -870,10 +885,6 @@ function ProcessDetailsGroup({
       ? t("chat.workedForSteps", { duration: formattedDuration, count: toolCallCount, steps: stepsUnit })
       : t("chat.workedFor", { duration: formattedDuration }))
     : (toolCallCount > 0 ? `${toolCallCount} ${stepsUnit}` : t("chat.processDetails")));
-
-  const settledLabel = planLabel
-    ? (formattedDuration ? `${planLabel} · ${formattedDuration}` : planLabel)
-    : stepsLabel;
 
   // Follow the live timeline unless a plan is pinned at the top or the user is reading.
   useLayoutEffect(() => {
@@ -960,7 +971,7 @@ function ProcessDetailsGroup({
         ) : (
           <span
             data-summary-label=""
-            title={planLabel ?? activityLabel ?? undefined}
+            title={activityLabel ?? undefined}
             style={{
               minWidth: 0,
               overflow: "hidden",
@@ -972,7 +983,7 @@ function ProcessDetailsGroup({
               transition: "color var(--motion-fast)",
             }}
           >
-            {settledLabel}
+            {stepsLabel}
           </span>
         )}
         <svg
@@ -1016,14 +1027,19 @@ function ProcessDetailsGroup({
         >
           {plan && (
             <section aria-label={t("chat.plan")} className="mb-1 rounded-[var(--ui-radius-md)] bg-bg-subtle px-2 py-1 text-[12px] leading-[1.4] text-text [font-family:var(--font-ui)]">
-              <div>{t("chat.plan")}</div>
+              <div>{t("chat.planTitle", { completed: plan.completed, total: plan.steps.length })}</div>
               {plan.steps.length ? (
                 <ol className="list-decimal pl-5">
-                  {plan.steps.map((step, index) => (
-                    <li key={index} aria-current={step === plan.current && step.status !== "completed" ? "step" : undefined} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                      {step.content}{step.status !== "unknown" && <span className="text-text-muted"> · {t(`chat.planStatus.${step.status}`)}</span>}
-                    </li>
-                  ))}
+                  {plan.steps.map((step, index) => {
+                    const completed = step.status === "completed";
+                    const isCurrent = step === plan.current && !completed;
+                    return (
+                      <li key={index} aria-current={isCurrent ? "step" : undefined} className={`whitespace-pre-wrap [overflow-wrap:anywhere]${completed ? " text-text-muted" : ""}`}>
+                        {step.content}{step.status !== "unknown" && <span className="text-text-muted"> · {t(`chat.planStatus.${step.status}`)}</span>}
+                        {isCurrent && step.status !== "inProgress" && <> · {t("chat.planCurrent")}</>}
+                      </li>
+                    );
+                  })}
                 </ol>
               ) : <div className="text-text-muted">{t("chat.planEmpty")}</div>}
             </section>
@@ -2655,7 +2671,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                         snapshots={streamingSnapshot}
                         isCompacting={isCompacting}
                         activeStepSummary={latchedLiveProcessSummary(
-                          liveProcessSummary(streamingParts.processMessage, agentPhase, t, isCompacting),
+                          liveProcessSummary(streamingParts.processMessage, agentPhase, liveToolResultsMap, t, isCompacting),
                           liveProcessActive,
                           liveProcessSummaryRef,
                           t("chat.thinking"),
@@ -2693,7 +2709,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 // Once the answer streams every step has finished, so the header already says what the turn did.
                 const answeringLive = !finalAnswerMessage && isLiveTail && Boolean(streamingParts.answerMessage) && !liveProcessActive;
                 const activeStepSummary = latchedLiveProcessSummary(
-                  liveProcessSummary(streamingAssistant, agentPhase, t, isCompacting),
+                  liveProcessSummary(streamingAssistant, agentPhase, liveToolResultsMap, t, isCompacting, completedAssistantParts[finalAssistantIdx]?.processMessage),
                   liveProcessActive,
                   liveProcessSummaryRef,
                   t("chat.thinking"),

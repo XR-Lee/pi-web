@@ -1,4 +1,5 @@
-import type { AgentMessage, AssistantContentBlock, AssistantMessage, ThinkingContent, ToolCallContent } from "./types";
+import type { AgentMessage, AssistantContentBlock, AssistantMessage, ThinkingContent } from "./types";
+import { AGY_TODO_TOOL } from "./agy-todo";
 import { stripAnsi } from "./ansi";
 
 interface DisplayOptions {
@@ -242,7 +243,7 @@ export function splitFinalAssistantBlocks(
 }
 
 export function countToolCallBlocks(blocks: AssistantContentBlock[]): number {
-  return blocks.filter((block): block is ToolCallContent => block.type === "toolCall").length;
+  return blocks.filter((block) => block.type === "toolCall" && block.toolName !== AGY_TODO_TOOL).length;
 }
 
 function withAssistantBlocks(

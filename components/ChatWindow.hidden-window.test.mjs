@@ -12,6 +12,10 @@ const lazy = await jiti.import("../lib/chat-lazy-load.ts");
 const outline = await jiti.import("../lib/chat-outline-jump.ts");
 const modelTiming = await jiti.import("../lib/model-timing.ts");
 const agyTodo = await jiti.import("../lib/agy-todo.ts");
+const { agyDelegationLabel, toolPresentation } = await jiti.import("../lib/tool-names.ts");
+const { imageToolDisplayKind } = await jiti.import("../lib/image-generation.ts");
+const { enLocale } = await jiti.import("../lib/i18n/messages/en.ts");
+const { translateMessage } = await jiti.import("../lib/i18n/format.ts");
 const file = ts.createSourceFile("ChatWindow.tsx", readFileSync(new URL("./ChatWindow.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 function find(node, predicate) {
   if (predicate(node)) return node;
@@ -22,7 +26,7 @@ const renderBody = find(file, (node) => ts.isArrowFunction(node) && ts.isBlock(n
   && node.body.statements.some((statement) => ts.isVariableStatement(statement)
     && statement.declarationList.declarations.some((declaration) => declaration.name.getText(file) === "renderGroup")));
 assert.ok(renderBody);
-const helpers = ["hasFinalAssistantAnswer", "findFinalAssistantIndex", "elapsedProcessSeconds", "isLiveProcessActivity", "lastStreamingBlock", "latchedLiveProcessSummary", "liveProcessSummary", "formatTurnActivity"]
+const helpers = ["hasFinalAssistantAnswer", "findFinalAssistantIndex", "elapsedProcessSeconds", "isLiveProcessActivity", "lastStreamingBlock", "latchedLiveProcessSummary", "imageStepLabel", "liveProcessSummary", "formatTurnActivity"]
   .map((name) => find(file, (node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join("\n");
 const groupPlan = file.text.slice(file.text.indexOf("  const streamingPlan ="), file.text.indexOf("  const wasFocusedPaneRef"));
 const code = ts.transpileModule(`${helpers}\n${groupPlan}\nreturn (${renderBody.getText(file)})();`, {
@@ -39,6 +43,7 @@ function render(messages, locate = null, overrides = {}) {
     MessageView: ({ message, turnDurationSeconds }) => React.createElement("p", { "data-duration": turnDurationSeconds }, message.role === "bashExecution" ? `SHELL:${message.command}` : typeof message.content === "string" ? message.content : (message.content ?? []).map((block) => block.text ?? (block.toolName === "ask_user" ? block.input?.question : "") ?? "").join("")),
     ProcessDetailsGroup: ({ children }) => React.createElement("section", null, children),
     getImageGenerationResult: () => null, IMAGE_RESULT_TYPE: "image-result",
+    agyDelegationLabel, toolPresentation, imageToolDisplayKind,
     getModelDisplayName: () => "model", modelNames: new Map(),
     messageRefs: { current: [] }, messageCwd: "/project", imageConfig: null, sideChatStartIdx: -1,
     sessionBusy: false, sessionEnded: false, bashRunning: false, directImageRunning: false, liveUserEntryIds: new Map(),
@@ -167,14 +172,43 @@ test("completed and live turns prefer their own latest plan and retain command a
     streamingParts: display.partitionAssistantMessage(liveMessage, { isStreaming: true }),
     MessageView: ({ message }) => React.createElement("p", null, Array.isArray(message.content)
       ? message.content.map((block) => block.toolCallId ?? block.text).join(" ") : message.content),
-    ProcessDetailsGroup: ({ plan, snapshots, revealSnapshotEntryId, children }) => {
-      plans.push({ step: plan.current.content, revealSnapshotEntryId });
+    ProcessDetailsGroup: ({ plan, snapshots, revealSnapshotEntryId, children, toolCallCount }) => {
+      plans.push({ step: plan.current.content, revealSnapshotEntryId, toolCallCount });
       return React.createElement("section", null, children, React.createElement("details", null, snapshots));
     },
   });
-  assert.deepEqual(plans, [{ step: "Settled step", revealSnapshotEntryId: undefined }, { step: "Live step", revealSnapshotEntryId: "entry-5" }]);
+  assert.deepEqual(plans, [{ step: "Settled step", revealSnapshotEntryId: undefined, toolCallCount: 2 }, { step: "Live step", revealSnapshotEntryId: "entry-5", toolCallCount: 0 }]);
   assert.match(html, /command-1[\s\S]*command-2[\s\S]*<details>[\s\S]*snapshot-1[\s\S]*snapshot-2[\s\S]*<\/details>[\s\S]*ANSWER/);
   assert.match(html, /ANSWER[\s\S]*<details>[\s\S]*snapshot-3[\s\S]*snapshot-4[\s\S]*<\/details>/);
+});
+
+test("live Steps confirm agy dispatch only after the matching result is acknowledged", () => {
+  const call = (id, title) => ({ type: "toolCall", toolCallId: id, toolName: "agy_tool", input: { title } });
+  const delegate = call("delegate", "agy subagent: Researcher");
+  const other = call("other", "Ordinary tool");
+  const batch = { role: "assistant", stopReason: "toolUse", content: [other, delegate] };
+  const ack = { role: "toolResult", toolCallId: "delegate", content: [], details: { agy: { name: "invoke_subagent", status: "completed" } } };
+  const running = (id, label) => ({ kind: "running_tools", tools: [{ id, name: "agy_tool", label }] });
+  const waiting = { kind: "waiting_model" };
+  const liveProcessSummaryRef = { current: null };
+  const summary = (messages, agentPhase, streamingAssistant = null) => {
+    const results = new Map(messages.filter((message) => message.role === "toolResult").map((result) => [result.toolCallId, result]));
+    const { html } = render([user, ...messages], null, {
+      agentRunning: true, sessionBusy: true, agentPhase, liveProcessSummaryRef,
+      streamState: { isStreaming: Boolean(streamingAssistant) }, streamingAssistant,
+      streamingParts: streamingAssistant ? display.partitionAssistantMessage(streamingAssistant, { isStreaming: true }) : {},
+      liveToolResultsMap: results, persistedToolResultsMap: results,
+      ProcessDetailsGroup: ({ activeStepSummary }) => React.createElement("section", null, activeStepSummary),
+      t: (key, params) => translateMessage("en", key, { en: enLocale.messages }, params),
+    });
+    return html.match(/<section>(.*?)<\/section>/)?.[1];
+  };
+  assert.equal(summary([], null, batch), "agy subagent: Researcher");
+  assert.equal(summary([batch], running("delegate")), "agy subagent: Researcher");
+  assert.equal(summary([batch, { ...ack, toolCallId: "other" }], waiting), "agy subagent: Researcher");
+  assert.equal(summary([batch, ack], waiting), "Delegated to Researcher");
+  assert.equal(summary([batch, ack], running("other", "Ordinary tool")), "Ordinary tool");
+  assert.equal(summary([batch, { ...ack, isError: true }], waiting), "agy subagent: Researcher");
 });
 
 test("ordinary no-answer turns skip hidden slots and preserve ids and locate-window bookkeeping", () => {

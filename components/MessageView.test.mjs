@@ -541,10 +541,16 @@ test("agy's built-in delegation names the role and shows the task without a chil
   const block = { type: "toolCall", toolCallId: "delegate", toolName: "agy_tool", input: { title: "agy subagent: Researcher", task: "Check the parser", type: "research" } };
   const result = { role: "toolResult", content: [], details: { agy: { name: "invoke_subagent", status: "completed" } } };
   const render = (props = {}) => renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, { block, result, defaultExpanded: true, onOpenSession() {}, ...props })));
-  assert.match(render(), /Delegated to Researcher/);
-  assert.match(render(), /Check the parser/);
+  assert.match(render(), />Delegated to Researcher</);
+  for (const outcome of [undefined, { ...result, details: {} }, { ...result, details: { agy: { name: "invoke_subagent", status: "in_progress" } } }, { ...result, isError: true }]) {
+    const html = render({ result: outcome });
+    assert.match(html, />agy subagent: Researcher</);
+    assert.doesNotMatch(html, /Delegated to|Waiting|Completed|Open sub-agent session/);
+    if (outcome?.isError) assert.match(html, /class="is-error"/);
+  }
+  assert.match(render(), />Task<[\s\S]*Check the parser/);
   assert.doesNotMatch(render(), /Open sub-agent session/);
-  assert.doesNotMatch(render({ result: { ...result, isError: true } }), /Delegated to/);
+  assert.match(render({ block: { ...block, input: { title: "agy subagent: task" } } }), />Delegated to an agy subagent</);
 });
 
 test("agy command headers keep the original tool name on hover without a source badge", () => {

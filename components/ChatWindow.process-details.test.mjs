@@ -99,9 +99,9 @@ test("streams process blocks inside steps and answer blocks outside", () => {
 test("prioritizes the latest plan per process group and discloses its original snapshots", () => {
   assert.match(source, /splitAgyTodo\(message, persistedToolResultsMap\)/);
   assert.match(source, /plan=\{\(isLiveTail \? streamingPlan\?\.plan : undefined\) \?\? group\.plan\}/);
-  assert.match(source, /const planLabel = !isPanelOpen && !isCompacting && plan/);
+  assert.match(source, /const planLabel = isStreaming && !isPanelOpen && !isCompacting && plan/);
   assert.match(source, /planLabel \|\| activeStepSummary/);
-  assert.match(source, /\{settledLabel\}/);
+  assert.match(source, /\{stepsLabel\}/);
   assert.match(source, /<details ref=\{snapshotsRef\}>[\s\S]*?\{snapshots\}/);
 });
 

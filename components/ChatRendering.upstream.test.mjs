@@ -77,21 +77,22 @@ test("only complete, content-only write arguments get the readable text view", (
 });
 
 test("compaction overrides stale tool/thinking summaries even when an answer already exists", () => {
-  const summary = helper("liveProcessSummary")({ displayToolName: (name) => name, imageStepLabel: () => null, lastStreamingBlock: (message) => message?.content.at(-1) });
+  const summary = helper("liveProcessSummary")({ lastStreamingBlock: (message) => message?.content.at(-1) });
+  const results = new Map();
   const active = helper("isLiveProcessActivity")({ lastStreamingBlock: (message) => message?.content.at(-1) });
   for (const phase of [null, { kind: "waiting_model" }, { kind: "running_tools", tools: [{ name: "read" }] }]) {
-    assert.equal(summary({ content: [{ type: "thinking" }] }, phase, (key) => key, true), "chat.compacting");
+    assert.equal(summary({ content: [{ type: "thinking" }] }, phase, results, (key) => key, true), "chat.compacting");
     assert.equal(active(true, false, null, phase, true, true), true);
   }
   assert.equal(active(false, false, null, null, true, true), false);
-  assert.equal(summary({ content: [{ type: "thinking" }] }, null, (key) => key, false), "chat.thinking");
+  assert.equal(summary({ content: [{ type: "thinking" }] }, null, results, (key) => key, false), "chat.thinking");
   const latchedSummary = helper("latchedLiveProcessSummary")();
   const latched = { current: "read" };
   assert.equal(latchedSummary("Compacting", true, latched, "Thinking", "Compacting"), "Compacting");
   assert.equal(latched.current, "read");
   assert.equal(latchedSummary(null, true, latched, "Thinking"), "read");
-  assert.match(windowSource, /liveProcessSummary\(streamingAssistant, agentPhase, t, isCompacting\)/);
-  assert.match(windowSource, /liveProcessSummary\(streamingParts.processMessage, agentPhase, t, isCompacting\)/);
+  assert.match(windowSource, /liveProcessSummary\(streamingAssistant, agentPhase, liveToolResultsMap, t, isCompacting,/);
+  assert.match(windowSource, /liveProcessSummary\(streamingParts.processMessage, agentPhase, liveToolResultsMap, t, isCompacting\)/);
 });
 
 test("long table cells wrap without fixed layout; long dialog titles shrink/scroll above the options", () => {

@@ -1,4 +1,5 @@
 import { getImageGenerationResult, IMAGE_TOOL_NAME } from "./image-generation";
+import { AGY_TODO_TOOL } from "./agy-todo";
 import { thinkingDurationSeconds } from "./message-display";
 import { isAgyDelegation, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "./tool-names";
 import type { AssistantMessage, ToolResultMessage } from "./types";
@@ -47,7 +48,7 @@ export function summarizeTurnActivity(
       activity.thoughtSeconds += thinkingDurationSeconds(block, message) ?? 0;
       continue;
     }
-    if (block.type !== "toolCall") continue;
+    if (block.type !== "toolCall" || block.toolName === AGY_TODO_TOOL) continue;
     const result = toolResults?.get(block.toolCallId);
     if (!result) continue;
     // pi-agy-acp's get-result/steer/stop cards: covered by the subagent count, as SKIP_TOOLS are.

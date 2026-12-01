@@ -22,12 +22,13 @@ import { formatDuration } from "@/lib/i18n/format";
 import { toolClockMs, type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { getToolPreview } from "@/lib/tool-preview";
+import { readAgyTodoPlan } from "@/lib/agy-todo";
 import { stripAnsi } from "@/lib/ansi";
 import { formatMessageCost, getAssistantErrorMessage, getThinkingPreview, thinkingDurationSeconds, isEmptyThinkingBlock, isAssistantAborted, isAssistantTruncated, isSubagentNotificationMessage, splitThinkingPieces } from "@/lib/message-display";
 import { parseUnifiedPatch, unifiedDiffRows, type SplitDiffCell, type SplitDiffFile } from "@/lib/patch";
 import { editPreview } from "@/lib/edit-preview";
 import { parseApplyPatch } from "@/lib/apply-patch";
-import { displayToolName, isAgyDelegation, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
+import { agyDelegationLabel, displayToolName, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
 import { resolveLocalFilePath } from "@/lib/file-links";
 import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import { isThinkingExpandedByDefault, THINKING_EXPANDED_EVENT } from "@/lib/thinking-expansion-preference";
@@ -1425,9 +1426,9 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
     : undefined;
   const imageKind = imageToolDisplayKind(block.toolName, block.input, result?.details);
   const presentation = toolPresentation(block.toolName, block.input);
-  const delegated = isAgyDelegation(block.toolName, result);
-  const task = delegated && typeof block.input?.task === "string" ? block.input.task : undefined;
-  const toolLabel = label ?? (delegated ? t("subagent.agyDelegated", { role: presentation.label.replace(/^agy subagent: /, "") }) : imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
+  const delegationLabel = agyDelegationLabel(block.toolName, block.input?.title, result, t);
+  const task = delegationLabel && typeof block.input?.task === "string" ? block.input.task : undefined;
+  const toolLabel = label ?? delegationLabel ?? (imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
   const resultDiff = result && !result.isError ? getResultDiff(result) : null;
 
   // Result display
@@ -1440,7 +1441,13 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   const resultIsEmpty = resultText === null ? false : (resultText.trim() === "(no output)" || resultText.trim() === "");
   const isError = result?.isError ?? false;
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
-  const preview = getToolPreview(block, cwd);
+  const plan = notRun && !result ? undefined : readAgyTodoPlan(block, result);
+  const current = plan?.current?.status === "completed" ? undefined : plan?.current;
+  const preview = plan
+    ? { text: t(current ? "chat.planProgressCurrent" : plan.steps.length ? "chat.planProgress" : "chat.planProgressEmpty", {
+      completed: plan.completed, total: plan.steps.length, item: current?.content ?? "",
+    }) }
+    : getToolPreview(block, cwd);
   const previewPath = preview.path;
   const opensFile = presentation.as.toLowerCase() === "read" || isEditTool || isWriteToolName(block.toolName);
   const openablePath = previewPath && opensFile && !isError ? resolveLocalFilePath(previewPath, cwd) : null;
@@ -1456,10 +1463,10 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           onClick={() => setExpanded((v) => !v)}
         >
           <div className="step-icon" style={isError ? { color: "var(--danger)" } : undefined}>
-            <ToolIcon toolName={subagent || delegated ? "Agent" : presentation.as} isError={isError} size={12} />
+            <ToolIcon toolName={subagent || delegationLabel ? "Agent" : presentation.as} isError={isError} size={12} />
           </div>
           <span className="step-label" title={labelTitle ?? (presentation.label === block.toolName ? undefined : block.toolName)}>
-            {toolLabel}
+            {plan && label == null ? t("chat.plan") : toolLabel}
           </span>
           {presentation.source && presentation.source !== "agy" && <span className="step-tag">{presentation.source}</span>}
           {isStreamingInput ? (

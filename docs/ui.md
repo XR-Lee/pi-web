@@ -53,7 +53,7 @@ Design notes moved out of AGENTS.md. Typography rules are enforced by `component
 - Accent is VS Code's blue (`#005fb8` / `#4daafc`); semantic colors after Cursor (light red `#ad1f2a`, amber text `#965700`, green `#00723e`). The PWA `theme-color` is the canvas (`--bg`), the color of the top bar under the status bar.
 
 ## Antigravity steps
-- The Steps header previews the latest structured plan in that process group. Expand it for the checklist; earlier snapshots are under Plan snapshots. Commands and other events stay in order. A plan reflects the agent’s last report, not independent evidence that a step ran.
+- During a run the Steps header previews the current plan item; after the run it summarizes actual activity. Plan updates do not count as tool actions. Expand for the latest checklist and completion count; previous states are under Plan snapshots. Commands and other events stay in order. A plan reflects the agent’s last report, not independent evidence that a step ran.
 - A successful built-in agy delegation says who received the task. Expand it for the assignment. ACP acknowledges dispatch, not child completion; only a pi-managed child has an Open session link.
 
 ## Color budget
