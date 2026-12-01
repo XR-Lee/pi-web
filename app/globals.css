@@ -5461,20 +5461,46 @@ span.token.table {
   white-space: nowrap;
 }
 
+.session-row-meta {
+  display: flex;
+}
+
 .session-row-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  /* Keep the actions in the tab order without reserving space at rest. */
+  position: absolute;
+  right: 6px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--motion-fast), background var(--motion-fast);
 }
 
-.session-list-row:hover .session-row-actions,
+/* Swap metadata for the buttons in the row layout, so the title can use the freed space. */
 .session-list-row:has(:focus-visible) .session-row-actions {
-  opacity: 1 !important;
-  pointer-events: auto !important;
+  position: static;
+  opacity: 1;
+  pointer-events: auto;
+}
+.session-list-row:has(.session-row-actions):has(:focus-visible) .session-row-meta {
+  display: none;
 }
 
-/* Row actions (pin, open in new tab) fade in with the row's hover, rest at the row's
-   text tier, and answer their own hover with a neutral fill (no accent: it marks state). */
+/* On touch, the long-press menu provides the same actions without a sticky hover. */
+@media (hover: hover) {
+  .session-list-row:hover .session-row-actions {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .session-list-row:has(.session-row-actions):hover .session-row-meta {
+    display: none;
+  }
+}
+
+/* Row actions (pin, open in new tab) rest at the row's text tier and answer their
+   own hover with a neutral fill (no accent: it marks state). */
 .session-row-pin,
 .session-row-open {
   background: transparent;
@@ -5492,16 +5518,6 @@ span.token.table {
   }
 }
 
-/* The time (or the waiting/error word) cross-fades with the actions that cover it. */
-.session-row-meta {
-  transition: opacity var(--motion-fast);
-}
-
-.session-list-row:has(.session-row-actions):hover .session-row-meta,
-.session-list-row:has(.session-row-actions):has(:focus-visible) .session-row-meta {
-  opacity: 0 !important;
-}
-
 /* Keyboard focus rings the whole row, inset, like the nav and project rows (whose button is the row);
    the session's own button only covers the title. */
 .session-list-row > button:focus-visible {
@@ -5510,18 +5526,6 @@ span.token.table {
 .session-list-row:has(> button:focus-visible) {
   outline: auto;
   outline-offset: -2px;
-}
-
-/* Touch has no hover: row actions (pin included) live in the long-press menu. */
-@media (hover: none) {
-  .session-list-row:hover .session-row-actions {
-    opacity: 0 !important;
-    pointer-events: none !important;
-  }
-
-  .session-list-row:has(.session-row-actions):hover .session-row-meta {
-    opacity: 1 !important;
-  }
 }
 
 /* The state dot sits in the leading slot, in the project folders' column, so titles never shift. */

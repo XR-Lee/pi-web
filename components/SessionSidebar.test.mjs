@@ -149,7 +149,7 @@ test("session rows use one compact line without message counts", async () => {
   assert.match(html, />2h<\/span>/);
   assert.doesNotMatch(html, /987654|msgs|messagesCount/);
   assert.match(html, /class="session-row-meta"/);
-  assert.match(html, /class="session-row-actions"/);
+  assert.doesNotMatch(html, /class="session-row-actions"/, "rows without actions keep their metadata");
   assert.doesNotMatch(html, /Keeping prompt cache warm/);
   const warm = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
     session: { id: "warm", name: "Warm", firstMessage: "", modified: new Date().toISOString(), messageCount: 1 },
@@ -271,7 +271,7 @@ test("keeps a session visible when the delete request fails", () => {
 
 test("does not expose disk-backed actions for transient sessions", () => {
   assert.match(sessionItemSource, /if \(session\.transient\) return;/);
-  assert.match(sessionItemSource, /\{!selection && !session\.transient && \(\s*<div className="session-row-actions"/);
+  assert.match(sessionItemSource, /\{!selection && !session\.transient && \(onTogglePin \|\| onOpenInNewTab\) && \(\s*<div className="session-row-actions"/);
 });
 
 test("hides subagent rows and aggregates their state into the main session row", () => {
@@ -362,11 +362,13 @@ test("session delete uses the same confirm popover as project delete", () => {
 
 test("reveals row action buttons on hover, keyboard focus (:has(:focus-visible)), or mobile long-press, avoiding mouse click focus retention", async () => {
   const globalCss = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
-  assert.match(globalCss, /\.session-list-row:has\(:focus-visible\) \.session-row-actions/);
+  assert.match(globalCss, /\.session-row-actions \{[^}]*position: absolute;[^}]*opacity: 0;[^}]*pointer-events: none;/);
+  assert.match(globalCss, /\.session-list-row:has\(:focus-visible\) \.session-row-actions \{\s*position: static;/);
+  assert.match(globalCss, /@media \(hover: hover\) \{\s*\.session-list-row:hover \.session-row-actions \{\s*position: static;[^}]*\}\s*\.session-list-row:has\(\.session-row-actions\):hover \.session-row-meta \{\s*display: none;/);
   assert.match(globalCss, /\.workspace-list-row:has\(:focus-visible\) \.workspace-row-action/);
   assert.doesNotMatch(globalCss, /\.workspace-list-row:focus-within \.workspace-row-action/);
   assert.doesNotMatch(globalCss, /\.session-list-row:focus-within \.session-row-actions/);
-  assert.match(globalCss, /\.session-list-row:has\(\.session-row-actions\):has\(:focus-visible\) \.session-row-meta/);
+  assert.match(globalCss, /\.session-list-row:has\(\.session-row-actions\):has\(:focus-visible\) \.session-row-meta \{\s*display: none;/);
   assert.doesNotMatch(globalCss, /\.session-list-row:has\(\.session-row-actions\):focus-within \.session-row-meta/);
 });
 
@@ -406,6 +408,10 @@ test("mark all as read takes each row's read path: manual reads for the shared r
   assert.match(body, /manualReadIdsRef\.current\.set\(id, at\)/);
   assert.match(body, /setSharedReadAt\(/);
   assert.match(body, /setUnreadMarks\(/);
+});
+
+test("pinned rows show the same project label as status and time rows and keep the path tooltip", () => {
+  assert.match(source, /pinnedFamilies\.map\(\(family\) => .*renderSessionFamily\(family, true, familyProjectLabel\(family\)\)/);
 });
 
 test("status and time groupings: pinned first, then non-empty titled sections with show more", () => {

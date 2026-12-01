@@ -1722,9 +1722,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
       status: familyStatus(family),
       project: projectNames.get(workspaceKeyOf(family.root)) ?? getFileName(family.root.projectRoot ?? family.root.cwd),
     })), [sessionSearchOpen, listedFamilies, archivedMemberIds, familyStatus, projectNames]);
-  // Rows of another project name it before the time; the selected project's need not.
-  // By status / by time every row names its project, the selected one's included: a row's place
-  // there says nothing about its project (only the by-project view groups them).
+  // Pinned, by-status, and by-time rows name their project because their section doesn't.
   const familyProjectLabel = (family: SessionFamily) => {
     const key = workspaceKeyOf(family.root);
     return projectNames.get(key) ?? getFileName(family.root.projectRoot ?? family.root.cwd);
@@ -2081,7 +2079,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
           </div>
           {pinnedOpen && (
             <div ref={pinnedListRef} className="sidebar-list-scroll">
-              {pinnedFamilies.map((family) => <div key={family.root.id}>{renderSessionFamily(family, true)}</div>)}
+              {pinnedFamilies.map((family) => <div key={family.root.id}>{renderSessionFamily(family, true, familyProjectLabel(family))}</div>)}
             </div>
           )}
         </div>
@@ -2898,7 +2896,7 @@ export function SessionItem({
             </div>
           </button>
 
-          <div className="session-row-meta" style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", flexShrink: 1, minWidth: 0, color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>
+          <div className="session-row-meta" style={{ alignItems: "center", justifyContent: "flex-end", flexShrink: 1, minWidth: 0, color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>
             {!needsYou && projectLabel && <span className="session-row-project">{projectLabel}</span>}
             {/* A worktree is the branch glyph right before the time, as Cursor places it (branch in the
                 tooltip), standing in for the project separator, close to the time. */}
@@ -2908,11 +2906,8 @@ export function SessionItem({
             </span>
           </div>
 
-          {/* Action buttons — shown on hover or keyboard focus. Opaque over the title:
-              dark hover/selected are translucent overlays, so paint the panel under them. */}
-          {!selection && !session.transient && (
-            <div className="session-row-actions" style={{ display: "flex", alignItems: "center", gap: 2, position: "absolute", right: 4, top: 0, height: "100%",
-              background: isSelected ? "linear-gradient(var(--bg-selected), var(--bg-selected)), var(--bg-panel)" : hovered ? "linear-gradient(var(--bg-hover), var(--bg-hover)), var(--bg-panel)" : "var(--bg-panel)", paddingLeft: 4, borderRadius: 4 }}>
+          {!selection && !session.transient && (onTogglePin || onOpenInNewTab) && (
+            <div className="session-row-actions">
               {onTogglePin && (
                 <button
                   type="button"
