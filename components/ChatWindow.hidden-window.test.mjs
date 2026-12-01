@@ -157,6 +157,44 @@ test("hidden-only wakeups have no visible row or ref and open their own streamin
   assert.deepEqual(range, { startIndex: 0, endIndex: 3, totalCount: 3 });
 });
 
+test("keeps in-run subagent reports in Steps before, during, and after the next assistant", () => {
+  const saved = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", toolCallId: "SAVED_CALL", toolName: "bash", input: {} }] };
+  const notice = { role: "custom", customType: "pi-web:subagent-notification", display: true, details: { delivery: "steer" }, content: "IN_RUN_REPORT" };
+  const other = { role: "custom", customType: "extension", display: true, content: "OTHER_CUSTOM" };
+  const messages = [user, saved, { role: "toolResult", toolCallId: "SAVED_CALL", content: [] }, notice, other];
+  const next = { role: "assistant", content: [{ type: "thinking", thinking: "NEXT_THOUGHT" }] };
+  const running = {
+    agentRunning: true, sessionBusy: true,
+    MessageView: ({ message }) => React.createElement("p", null, Array.isArray(message.content)
+      ? message.content.map((block) => block.toolCallId ?? block.thinking ?? block.text).join("") : message.content),
+  };
+  const waiting = render(messages, null, running).html;
+  const streaming = render(messages, null, {
+    ...running, streamState: { isStreaming: true }, streamingAssistant: next,
+    streamingParts: display.partitionAssistantMessage(next, { isStreaming: true }),
+  }).html;
+  const history = render([...messages, { ...answer, content: [...next.content, ...answer.content] }], null, {
+    MessageView: running.MessageView,
+  }).html;
+  for (const [html, steps] of [
+    [waiting, /SAVED_CALL[\s\S]*IN_RUN_REPORT/],
+    [streaming, /SAVED_CALL[\s\S]*IN_RUN_REPORT[\s\S]*NEXT_THOUGHT/],
+    [history, /SAVED_CALL[\s\S]*IN_RUN_REPORT[\s\S]*NEXT_THOUGHT/],
+  ]) {
+    const folds = [...html.matchAll(/<section>([\s\S]*?)<\/section>/g)];
+    assert.equal(folds.length, 1);
+    assert.match(folds[0][1], steps);
+    assert.equal((html.match(/IN_RUN_REPORT/g) ?? []).length, 1);
+  }
+  assert.match(waiting, /<\/section>[\s\S]*OTHER_CUSTOM/);
+  assert.match(streaming, /<\/section>[\s\S]*OTHER_CUSTOM/);
+  assert.match(history, /<\/section>[\s\S]*ANSWER/);
+
+  // A pre-report reply must not send subsequent, already persisted tool calls outside Steps.
+  const resumedTools = render([user, answer, notice, saved], null, running).html;
+  assert.match(resumedTools, /<section>[\s\S]*IN_RUN_REPORT[\s\S]*SAVED_CALL[\s\S]*<\/section>/);
+});
+
 test("completed and live turns prefer their own latest plan and retain command and snapshot order", () => {
   const toolBatch = (...content) => ({ role: "assistant", stopReason: "toolUse", content });
   const todo = (id, content) => ({ type: "toolCall", toolCallId: id, toolName: "agy_todo", input: { entries: [{ content, status: "in_progress" }] } });

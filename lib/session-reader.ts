@@ -789,7 +789,7 @@ function sessionGroupMessage(entry: SessionEntry): MessageGroupMessage {
     case "branch_summary":
       return entry.summary ? { role: "user" } : {};
     case "custom_message":
-      return { role: "custom", customType: entry.customType, display: entry.display };
+      return { role: "custom", customType: entry.customType, display: entry.display, details: entry.details };
     default:
       return {};
   }

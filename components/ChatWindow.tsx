@@ -12,7 +12,7 @@ import { normalizeCustomPanelLines, stripAnsi } from "@/lib/ansi";
 import { splitNoticeLinks, splitNoticeText } from "@/lib/notice-text";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { isImeComposing } from "@/lib/ime";
-import { countToolCallBlocks, getAssistantErrorMessage, getDisplayableAssistantBlocks, hasTrailingFinalAnswer, isAbortedAssistantError, getMessageGroupBoundaries, isHiddenCustomMessage, isSubagentNotificationMessage, partitionAssistantMessage } from "@/lib/message-display";
+import { countToolCallBlocks, getAssistantErrorMessage, getDisplayableAssistantBlocks, hasTrailingFinalAnswer, isAbortedAssistantError, getMessageGroupBoundaries, isHiddenCustomMessage, isInRunSubagentNotification, isSubagentNotificationMessage, partitionAssistantMessage } from "@/lib/message-display";
 import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-files";
 import { truncateStatusReason } from "@/lib/session-status";
 import { TurnFilesContext } from "./TurnWrittenFiles";
@@ -642,6 +642,8 @@ function hasFinalAssistantAnswer(message: AgentMessage): boolean {
 
 function findFinalAssistantIndex(messages: AgentMessage[], userIdx: number, endIdx: number): number {
   for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
+    // Work continued after this report; an earlier reply cannot end the later tool steps.
+    if (isInRunSubagentNotification(messages[candidateIdx])) break;
     if (hasFinalAssistantAnswer(messages[candidateIdx])) return candidateIdx;
   }
   for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
@@ -1972,8 +1974,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   // Only the presence of a streaming process changes the slot layout, not its text or tool output.
   const hasStreamingProcess = Boolean(streamingParts.processMessage);
   const { groups, lastBoundaryIdx, visibleRefIndexByMessage, outlineTargetIndex } = useMemo(() => {
-    // A subagent notification triggers a model turn without posing as
-    // a user message, so it is a grouping boundary but not a chat anchor.
     let lastBoundaryIdx = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (groupBoundaries.has(i)) { lastBoundaryIdx = i; break; }
@@ -2049,8 +2049,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       let processStartTime: number | undefined;
       let processEndTime: number | undefined;
 
-      for (let processIdx = processStartIdx; processIdx <= processEndIdx; processIdx++) {
+      for (let processIdx = processStartIdx; processIdx < endIdx; processIdx++) {
         const processMessage = messages[processIdx];
+        // In-run reports belong to Steps even before the next assistant is saved.
+        if (processIdx > processEndIdx && !isInRunSubagentNotification(processMessage)) continue;
         if (typeof processMessage.timestamp === "number" && Number.isFinite(processMessage.timestamp)) {
           processStartTime = processStartTime === undefined ? processMessage.timestamp : Math.min(processStartTime, processMessage.timestamp);
           processEndTime = processEndTime === undefined ? processMessage.timestamp : Math.max(processEndTime, processMessage.timestamp);
@@ -2174,7 +2176,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       }
       if (finalAssistantIdx >= 0) {
         for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
-          if (isHiddenCustomMessage(messages[renderIdx])) continue;
+          const message = messages[renderIdx];
+          if (isHiddenCustomMessage(message) || isInRunSubagentNotification(message)) continue;
           markOutlineTarget([entryIds[renderIdx]]);
           groups.push({ idx: renderIdx });
         }

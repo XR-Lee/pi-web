@@ -575,7 +575,7 @@ function buildSubagentNotification(runs: SubagentRunInfo[]): {
   };
 }
 
-function makeParentNotification(runs: SubagentRunInfo[]) {
+function makeParentNotification(runs: SubagentRunInfo[], delivery: "steer" | "followUp") {
   const notification = buildSubagentNotification(runs);
   const notificationId = randomUUID();
   return {
@@ -586,6 +586,7 @@ function makeParentNotification(runs: SubagentRunInfo[]) {
       display: true,
       details: {
         kind: "pi-web-subagent-wave",
+        delivery,
         notificationId,
         sessionIds: notification.included.map((run) => run.sessionId),
         results: notification.included.map((run) => ({ sessionId: run.sessionId, parentToolCallId: run.parentToolCallId })),
@@ -621,7 +622,7 @@ function flushParentNotifications(
   if (parent.isRunning() || parent.canStartBackgroundFollowUp?.() === false) return false;
   const runs = pendingParentNotificationRuns(parentSessionId);
   if (runs.length === 0) return false;
-  const notification = makeParentNotification(runs);
+  const notification = makeParentNotification(runs, "followUp");
   if (notification.included.length === 0) return false;
 
   inFlightParents.add(parentSessionId);
@@ -650,7 +651,7 @@ function flushParentNotifications(
     // Pi splices the listener array on unsubscribe, skipping the next listener during emit.
     queueMicrotask(unsubscribe);
   });
-  const delivery = parent.inner.sendCustomMessage(notification.message, { deliverAs: "followUp", triggerTurn: true });
+  const delivery = parent.inner.sendCustomMessage(notification.message, { deliverAs: notification.message.details.delivery, triggerTurn: true });
   let continueFlush = true;
   void delivery.catch((error) => {
     continueFlush = parentHasSubagentNotification(parent, notificationId);
@@ -1031,10 +1032,10 @@ export function createSubagentController(
     } catch {
       return; // Unknown queue layout: leave the reports for idle delivery.
     }
-    const notification = makeParentNotification(runs);
+    const notification = makeParentNotification(runs, "steer");
     if (!notification.included.length) return;
     steeredNotifications.set(parent, notification);
-    void inner.sendCustomMessage(notification.message, { deliverAs: "steer" }).catch((error) => {
+    void inner.sendCustomMessage(notification.message, { deliverAs: notification.message.details.delivery }).catch((error) => {
       if (steeredNotifications.get(parent) === notification) steeredNotifications.delete(parent);
       console.error("[pi-web] failed to steer subagent results:", errorMessage(error));
     });

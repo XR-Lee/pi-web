@@ -207,8 +207,11 @@ only their host is displayed, while the full URL stays in href/title.
 
 `getMessageGroupBoundaries()` is shared by chat rendering, turn activity/file
 summaries, live-tail detection and history pagination. User messages, visible
-compaction summaries and the two subagent notices keep their fixed boundaries;
-subagent notices remain in process details, not visible anchors. Other custom /
+compaction summaries and subagent notices that wake an idle parent start a group.
+A Pi Web notice delivered during the run stays in the current Steps, in arrival
+order. The notice records its delivery mode so replay matches live chat; older
+notices and third-party reports retain their separate group. In both cases the
+report is in process details, not a chat anchor. Other custom /
 `!` stretches after an assistant ending in `stop` or `aborted` open a new turn
 only when followed by another assistant (or at a running agent's tail).
 `length` / `error` continuations stay in the same logical prompt.

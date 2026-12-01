@@ -65,8 +65,7 @@ export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; cus
     || (message.role === "custom" && message.customType === "compaction" && !isHiddenCustomMessage(message));
 }
 
-// pi-web's own completion notice, and @tintinweb/pi-subagents' bare `subagent-notification`:
-// both are follow-ups that trigger a turn, so they start one (a boundary, not an anchor).
+// Both Pi Web and @tintinweb/pi-subagents have a visible completion notice.
 export function isSubagentNotificationMessage(
   message: { role?: AgentMessage["role"]; customType?: string; display?: boolean },
 ): boolean {
@@ -75,16 +74,20 @@ export function isSubagentNotificationMessage(
     && !isHiddenCustomMessage(message);
 }
 
-export function isMessageGroupBoundary(
-  message: { role?: AgentMessage["role"]; customType?: string; display?: boolean },
-): boolean {
-  return isMessageGroupAnchor(message) || isSubagentNotificationMessage(message);
+export function isInRunSubagentNotification(message: MessageGroupMessage): boolean {
+  return message.customType === "pi-web:subagent-notification" && isSubagentNotificationMessage(message)
+    && (message.details as { delivery?: string } | undefined)?.delivery === "steer";
+}
+
+export function isMessageGroupBoundary(message: MessageGroupMessage): boolean {
+  return isMessageGroupAnchor(message) || (isSubagentNotificationMessage(message) && !isInRunSubagentNotification(message));
 }
 
 export interface MessageGroupMessage {
   role?: AgentMessage["role"];
   customType?: string;
   display?: boolean;
+  details?: unknown;
   stopReason?: string;
   timestamp?: number;
 }
@@ -114,7 +117,8 @@ export function getMessageGroupBoundaries(
     let lastVisibleCustom = -1;
     while (end < messages.length && !isConversation(messages[end])) {
       hasBoundary ||= boundaries.has(end);
-      if (messages[end].role === "custom") {
+      // An explicit in-run delivery is not evidence that an extension woke the parent.
+      if (messages[end].role === "custom" && !isInRunSubagentNotification(messages[end])) {
         lastCustom = end;
         if (!isHiddenCustomMessage(messages[end])) lastVisibleCustom = end;
       }
