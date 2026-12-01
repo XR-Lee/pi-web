@@ -1,5 +1,68 @@
 import assert from "node:assert/strict";
 
+const cells = Array(4).fill("A wide table cell takes several lines to read when fitted to the chat column. ".repeat(2).trim());
+const wideTable = ["| One | Two | Three | Four |", "| --- | --- | --- | --- |",
+  ...Array(3).fill(`| ${cells.join(" | ")} |`)].join("\n");
+const wideCode = `\`\`\`text\n${(`const value = ${"long_identifier + ".repeat(40)}0;\n`).repeat(2)}\`\`\``;
+export const markdownLayoutFixture = [
+  wideTable, wideCode, "Earlier reading material.\n\n".repeat(32).trim(),
+  "| Later table | Value |\n| --- | --- |\n| Short | Cell |",
+  "```text\nLater code block\n```", wideTable, wideCode,
+].join("\n\n");
+
+export async function checkMarkdownLayoutAnchor(browser, url) {
+  const shifts = [];
+  for (const [name, block] of [["Fit table to width", ".markdown-table-block"], ["Word wrap", ".markdown-code-block"]]) {
+    for (const [position, gap] of [["tail", 0], ["history", 128]]) {
+      const page = await browser.newPage({ viewport: { width: 1100, height: 900 }, locale: "en-US" });
+      try {
+        await page.goto(url);
+        const scroll = page.locator(".chat-scroll-fade");
+        const button = scroll.getByRole("button", { name, exact: true }).nth(1);
+        await button.waitFor({ state: "attached" });
+        const settle = () => page.evaluate(() => new Promise((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }));
+        const measure = () => button.evaluate((element, selector) => {
+          const scroll = element.closest(".chat-scroll-fade");
+          const [above, , below] = scroll.querySelectorAll(selector);
+          const { x, y, width, height } = element.getBoundingClientRect();
+          const point = [x + width / 2, y + height / 2];
+          return {
+            point, hit: element.contains(document.elementFromPoint(...point)),
+            pressed: element.getAttribute("aria-pressed"),
+            above: above.getBoundingClientRect().height, below: below.getBoundingClientRect().height,
+            gap: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop,
+          };
+        }, block);
+        await scroll.evaluate(async (element, distance) => {
+          await document.fonts.ready;
+          element.scrollTop = element.scrollHeight - element.clientHeight - distance;
+        }, gap);
+        await settle();
+        const before = await measure();
+        const label = `${name} (${position})`;
+        assert.ok(Math.abs(before.gap - gap) <= 1, `${label}: expected tail gap ${gap}, got ${before.gap}`);
+        assert.ok(before.hit && before.pressed === "false", `${label}: the second control must be visible and off`);
+        // A locator click can scroll the chat itself, hiding a broken reading anchor.
+        await page.mouse.click(...before.point);
+        await settle();
+        const after = await measure();
+        assert.equal(after.pressed, "true", label);
+        assert.ok(after.above - before.above > 32, `${label}: the preceding block must grow`);
+        // Growth below the click makes pinning to the tail move the clicked button up.
+        assert.ok(after.below - before.below > 32, `${label}: the following block must grow`);
+        const dy = after.point[1] - before.point[1];
+        if (Math.abs(dy) > 2) shifts.push(`${label}: y shifted ${dy.toFixed(1)}px (tail gap ${before.gap} → ${after.gap}px)`);
+      } finally {
+        await page.close();
+      }
+    }
+  }
+  assert.deepEqual(shifts, [], "Markdown layout changes must keep the clicked control at the same viewport y");
+  console.log("PASS: Markdown table fit and code wrap keep the clicked y at the tail and in history");
+}
+
 export async function checkChatAppearanceReset(page) {
   const width = page.getByRole("slider", { name: "Chat content width", exact: true });
   const fontSize = page.getByRole("slider", { name: "Chat font size", exact: true });

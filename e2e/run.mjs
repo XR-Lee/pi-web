@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
-import { checkChatAppearance } from "./chat-appearance.mjs";
+import { checkChatAppearance, checkMarkdownLayoutAnchor, markdownLayoutFixture } from "./chat-appearance.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -28,6 +28,7 @@ const LONG = "e2e-long-session";
 const BRANCH = "e2e-branch-session";
 const RICH = "e2e-rich-session";
 const COMPACTED = "e2e-compacted-session";
+const MARKDOWN_LAYOUT = "e2e-markdown-layout-session";
 const text = (i) => `E2E message ${String(i).padStart(4, "0")}`;
 const ids = (start, end) => Array.from({ length: end - start }, (_, i) => `e${start + i}`);
 
@@ -96,6 +97,10 @@ try {
   ];
   Object.assign(richEntries.at(-1).message, { provider: "test", model: "E2E Model" });
   writeSession(RICH, richEntries);
+  writeSession(MARKDOWN_LAYOUT, [
+    message("prompt", null, "user", "Read later Markdown blocks"),
+    message("answer", "prompt", "assistant", [{ type: "text", text: markdownLayoutFixture }]),
+  ]);
   // The default 50-entry page starts at compaction, with its user prompt outside it.
   const compactedEntries = [
     message("user", null, "user", "E2E prompt outside the compacted page"),
@@ -145,7 +150,7 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, MARKDOWN_LAYOUT].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
@@ -153,6 +158,7 @@ try {
   }
 
   browser = await chromium.launch();
+  await checkMarkdownLayoutAnchor(browser, `${base}/?session=${MARKDOWN_LAYOUT}`);
   page = await browser.newPage({ locale: "en-US" });
   const htmlReadOffsets = [];
   page.on("request", (request) => {

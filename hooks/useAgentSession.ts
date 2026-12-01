@@ -36,6 +36,7 @@ import {
   CHAT_SCROLL_REATTACH_TOLERANCE,
   CHAT_SCROLL_TAIL_TOLERANCE,
   getLiveFollowAttached,
+  isScrollAtTail,
 } from "@/lib/chat-lazy-load";
 import { mergeLoadedHistory } from "@/lib/chat-history-merge";
 import { isHiddenCustomMessage } from "@/lib/message-display";
@@ -2984,6 +2985,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     previousScrollTopRef.current = container.scrollTop;
   }, []);
 
+  function syncFollowAfterReflow(container: HTMLElement) {
+    // The layout correction isn't a user scroll toward the tail. Only keep following at the actual bottom.
+    previousScrollTopRef.current = container.scrollTop;
+    isNearBottomRef.current = isScrollAtTail(container.scrollTop, container.clientHeight, container.scrollHeight);
+  }
+
   const handleScrollPositionChange = useCallback(() => {
     const container = scrollContainerRef.current;
     if (container) {
@@ -3216,7 +3223,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     addNotice,
     setNoticePaused: setPausedNoticeId,
     handleToolPresetChange, handleThinkingLevelChange, loadTools, loadSlashCommands, loadArgumentCompletions, setActiveLeafId, setData, setMessages, loadContext, isOlderPageRequested,
-    scrollToBottom, scrollToMessage,
+    scrollToBottom, scrollToMessage, syncFollowAfterReflow,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
     // Subscriptions

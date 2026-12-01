@@ -1138,7 +1138,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     handleRecallQueue,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, loadArgumentCompletions,
-    loadContext, isOlderPageRequested, activeLeafId, scrollToBottom, scrollToMessage,
+    loadContext, isOlderPageRequested, activeLeafId, scrollToBottom, scrollToMessage, syncFollowAfterReflow,
   } = useAgentSession({
     session, sessionRunning, newSessionCwd, newSessionDraftKey, onAgentEnd: wrappedOnAgentEnd, onToolEnd, onAttentionNeeded: wrappedOnAttentionNeeded, onSessionCreated, onSessionForked: wrappedOnSessionForked,
     modelsRefreshKey, chatInputRef: ownChatInputRef, onBranchDataChange: onBranchDataChange ? branchDataChange : undefined, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
@@ -2520,6 +2520,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
             // Reading expanded content must not trigger ResizeObserver's tail follow.
             if (event.target instanceof Element && event.target.closest('button[aria-expanded], summary')) {
               isNearBottomRef.current = false;
+            }
+          }}
+          onClick={(event) => {
+            // Bubble after the Markdown toggle restores the clicked button's position.
+            if (event.target instanceof Element && event.target.closest(':is(.markdown-code-action, .markdown-table-copy)[aria-pressed]')) {
+              syncFollowAfterReflow(event.currentTarget);
             }
           }}
           className="chat-scroll-fade min-w-0 flex-1 overflow-x-hidden overflow-y-auto pt-4 pb-2 [scrollbar-width:none]"

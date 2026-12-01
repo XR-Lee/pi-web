@@ -1,6 +1,7 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useSyncExternalStore, type MouseEventHandler } from "react";
+import { restoreReadingAnchor, type ChatReadingAnchor } from "@/lib/chat-reading-anchor";
 
 /** Reading preferences for Markdown blocks, toggled from any block and shared by all (per browser). */
 export type MarkdownLayoutKey = "codeWrap" | "tableFit";
@@ -32,15 +33,25 @@ function subscribe(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 
-function toggle(key: MarkdownLayoutKey): void {
+function toggle(key: MarkdownLayoutKey, button: HTMLButtonElement): void {
   const next = !read(key);
+  // Earlier blocks reflow too. Keep the button in place within its pane (including nested Steps).
+  const anchors = new Map<HTMLElement, ChatReadingAnchor>();
+  let node: HTMLElement = button;
+  for (let box = button.parentElement; box; box = box.parentElement) {
+    const overflow = getComputedStyle(box).overflowY;
+    if (overflow !== "auto" && overflow !== "scroll") continue;
+    anchors.set(box, { node, offset: 0, top: node.getBoundingClientRect().top - box.getBoundingClientRect().top });
+    node = box;
+  }
   values[key] = next;
   document.documentElement.toggleAttribute(ATTRIBUTES[key], next);
+  for (const [box, anchor] of anchors) restoreReadingAnchor(box, anchor);
   try { window.localStorage.setItem(STORAGE_KEYS[key], next ? "1" : "0"); } catch { /* best effort */ }
   listeners.forEach((listener) => listener());
 }
 
-export function useMarkdownLayout(key: MarkdownLayoutKey): [boolean, () => void] {
+export function useMarkdownLayout(key: MarkdownLayoutKey): [boolean, MouseEventHandler<HTMLButtonElement>] {
   const value = useSyncExternalStore(subscribe, () => read(key), () => false);
-  return [value, () => toggle(key)];
+  return [value, (event) => toggle(key, event.currentTarget)];
 }
