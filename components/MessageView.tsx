@@ -1459,7 +1459,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           <span className="step-label" title={labelTitle ?? (presentation.label === block.toolName ? undefined : block.toolName)}>
             {toolLabel}
           </span>
-          {presentation.source && <span className="step-tag">{presentation.source}</span>}
+          {presentation.source && presentation.source !== "agy" && <span className="step-tag">{presentation.source}</span>}
           {isStreamingInput ? (
             <span className="step-preview">{t("chat.generatingToolInput")}</span>
           ) : previewPath ? (

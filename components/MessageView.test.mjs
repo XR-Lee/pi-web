@@ -537,6 +537,12 @@ test("renders subagents as standard tool calls with only an extra session button
   assert.doesNotMatch(ordinaryHtml, /Open sub-agent session/);
 });
 
+test("agy command headers keep the original tool name on hover without a source badge", () => {
+  const html = renderMessage({ role: "assistant", content: [{ type: "toolCall", toolCallId: "cmd", toolName: "agy_bash", input: { command: "ls" } }] });
+  assert.match(html, /title="agy_bash">bash</);
+  assert.doesNotMatch(html, />agy</);
+});
+
 test("keeps pending and successful tools neutral while retaining error emphasis", () => {
   const block = {
     type: "toolCall", toolCallId: "read-style", toolName: "read",
