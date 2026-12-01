@@ -17,14 +17,13 @@ test("未命名会话在首轮结束后会静默生成标题", () => {
   assert.doesNotMatch(source, /data-mobile-toolbar-action=\{mobile \? "name" : undefined\}/);
 });
 
-test("会话落盘后会用服务端记录清除临时状态", () => {
-  assert.match(source, /\{ \.\.\.prev, \.\.\.full, transient: full\.transient \?\? false \}/);
-  // A run's end reloads the sidebar list; its row reaches the selected session
-  // through the sessionCatalog effect (mergeCatalogRow), not a fetch of its own.
-  const agentEnd = source.slice(source.indexOf("const handleAgentEnd = useCallback"), source.indexOf("const handleAttentionNeeded"));
-  assert.match(agentEnd, /setRefreshKey\(\(k\) => k \+ 1\)/);
-  assert.doesNotMatch(agentEnd, /hydrateSelectedSession/);
-  assert.match(source, /prev\?\.id === full\.id \? mergeCatalogRow\(prev, full\) : prev/);
+test("创建、fork 和轮次结束都刷新侧栏，不另取会话列表", () => {
+  for (const name of ["handleSessionCreated", "handleSessionForked", "handleAgentEnd"]) {
+    const start = source.indexOf(`const ${name} = useCallback`);
+    assert.match(source.slice(start, source.indexOf("\n  }, [", start)), /setRefreshKey\(\(k\) => k \+ 1\)/);
+  }
+  // The shell can PATCH markers; the sidebar owns list reads, including after creation and forks.
+  assert.doesNotMatch(source, /fetch\("\/api\/sessions"(?!,\s*\{\s*method: "PATCH")/);
 });
 
 test("独立完成的任务不会被固定时间窗口吞掉通知", () => {

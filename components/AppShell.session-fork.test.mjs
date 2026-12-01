@@ -37,7 +37,6 @@ function setup(selectedId = "source") {
     getForkSessionName: () => forked.name,
     translate: (key, params) => params?.error ?? (key === "session.forkNamePrefix" ? "Fork: " : key),
     setChatTabs: (update) => { chatTabsRef.current = update(chatTabsRef.current); },
-    hydrateSelectedSession: (id) => events.push(["hydrate", id]),
     router: { replace: (url) => events.push(["navigate", url]) },
     fetch: () => { events.push(["request"]); return response; },
     sendAgentCommand: () => { events.push(["rpc"]); return response; },

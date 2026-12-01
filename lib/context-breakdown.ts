@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
-import { buildSessionContext, estimateTokens, SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, estimateTokens } from "@earendil-works/pi-coding-agent";
+import { openSessionForRead } from "./session-reader";
 
 /**
  * Estimated composition of the context the next request would carry, in pi's own
@@ -72,7 +73,7 @@ export function computeFileContextBreakdown(filePath: string): ContextBreakdown 
     cache.set(key, cached);
     return cached;
   }
-  const sm = SessionManager.open(filePath);
+  const sm = openSessionForRead(filePath);
   const breakdown = computeContextBreakdown(buildSessionContext(sm.getEntries(), sm.getLeafId()).messages);
   cache.set(key, breakdown);
   while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);

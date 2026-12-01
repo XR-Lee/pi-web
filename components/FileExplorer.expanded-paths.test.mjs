@@ -10,6 +10,13 @@ test("switching cwd restores that cwd's open folders instead of collapsing the t
   assert.match(source, /const restored = readExpandedPaths\(cwd\);\s*setExpandedPaths\(new Set\(restored\)\);\s*rememberExpandedPaths\(cwd, restored\);/);
 });
 
+test("fresh listing rows start unloaded and only folders can open, even with remembered paths", () => {
+  const listing = source.slice(source.indexOf("async function fetchEntries("), source.indexOf("async function fetchGitStatus("));
+  assert.doesNotMatch(listing, /loaded:/);
+  assert.match(source, /useState\(node\.loaded \?\? false\)/);
+  assert.match(source, /const open = node\.isDir && !onOpenDirectory && expandedPaths\.has\(node\.fullPath\);/);
+});
+
 test("every folder toggle is remembered under the current cwd", () => {
   const toggle = source.slice(source.indexOf("const handleToggleExpanded = useCallback"), source.indexOf("const applyUploadResult"));
   assert.match(toggle, /setExpandedPaths\(next\);\s*rememberExpandedPaths\(cwd, \[\.\.\.next\]\);/);

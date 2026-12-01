@@ -1501,8 +1501,8 @@ function TextFileViewer({
     (filePath: string, offset: number) => readContent(filePath, offset, Number.POSITIVE_INFINITY),
     [readContent],
   );
-  // Markdown/HTML preview needs the whole document, so read those in full up to a cap.
-  const autoLoadBytes = isFilePreviewPath(filePath) ? PREVIEW_AUTOLOAD_MAX_BYTES : 0;
+  // Markdown renders from source; served HTML needs just the first chunk's metadata.
+  const autoLoadBytes = getFileLanguage(filePath) === "markdown" ? PREVIEW_AUTOLOAD_MAX_BYTES : 0;
 
   const fetchGitDiff = useCallback(async (targetPath: string) => {
     const requestId = ++gitDiffRequestRef.current;
@@ -1672,14 +1672,22 @@ function TextFileViewer({
   const htmlServedForFile = htmlServed?.filePath === filePath ? htmlServed : null;
   const htmlInline = htmlOverServeCap || htmlServedForFile?.url === null;
 
-  // A half HTML document cannot render, so a chunked one previews inline from
-  // one whole-file fetch. A new file version (watch change) refetches it while
-  // the previous page stays up, so a live change does not flash "Loading"; more
-  // chunks of the same version do not.
+  // Source and small inline fallbacks use the decoded chunks (including UTF-16).
+  // Served previews never need this prefix.
+  const needsHtmlSource = displayMode === "source" || htmlOverServeCap
+    || (displayMode === "preview" && htmlInline && data && data.size <= PREVIEW_AUTOLOAD_MAX_BYTES);
+  useEffect(() => {
+    if (needsHtmlSource && data?.language === "html" && data.truncated && data.nextOffset < PREVIEW_AUTOLOAD_MAX_BYTES) {
+      void readContent(filePath, data.nextOffset, PREVIEW_AUTOLOAD_MAX_BYTES);
+    }
+  }, [needsHtmlSource, data, filePath, readContent]);
+
+  // Larger inline previews fetch the whole document once per version while Source stays chunked.
   const needsHtmlFull = htmlInline
     && displayMode === "preview"
     && data?.language === "html"
     && data.truncated
+    && data.size > PREVIEW_AUTOLOAD_MAX_BYTES
     && data.size <= HTML_PREVIEW_MAX_BYTES;
   useEffect(() => {
     if (!needsHtmlFull) {

@@ -388,28 +388,29 @@ export function AppShell() {
   const [draftTabsPersistenceFailed, setDraftTabsPersistenceFailed] = useState(false);
   const chatTabsRef = useRef<ChatTabItem[]>([]);
   chatTabsRef.current = chatTabs;
-  // The sidebar's list reload (after a run, fork, rename...) carries the selected
-  // session's server row: projectKey for a client-built transient session, and
-  // `transient: false` once its file exists. Merge it here instead of fetching
-  // the whole list again per session.
+  // The sidebar reload supplies server metadata for the selection and background tabs alike.
   const selectedSessionId = selectedSession?.id;
   useEffect(() => {
-    const full = selectedSessionId ? sessionCatalog.find((s) => s.id === selectedSessionId) : undefined;
-    if (!full) return;
-    setSelectedSession((prev) => prev?.id === full.id ? mergeCatalogRow(prev, full) : prev);
+    const selected = selectedSessionId && sessionCatalog.find((row) => row.id === selectedSessionId);
+    if (selected) setSelectedSession((prev) => prev?.id === selected.id ? mergeCatalogRow(prev, selected) : prev);
+  }, [selectedSessionId, sessionCatalog]);
+  useEffect(() => {
+    const byId = new Map(sessionCatalog.map((row) => [row.id, row]));
     setChatTabs((prev) => {
       let changed = false;
       const next = prev.map((tab) => {
-        if (tab.id !== full.id || tab.kind !== "session") return tab;
+        const full = tab.kind === "session" && byId.get(tab.id);
+        if (!full) return tab;
         const session = mergeCatalogRow(tab.session, full);
         const title = getSessionDisplayTitle(full);
-        if (session === tab.session && title === tab.title) return tab;
+        const projectKey = session?.projectKey ?? full.cwd;
+        if (session === tab.session && title === tab.title && projectKey === tab.projectKey) return tab;
         changed = true;
-        return { ...tab, title, session };
+        return { ...tab, title, session, projectKey };
       });
       return changed ? next : prev;
     });
-  }, [selectedSessionId, sessionCatalog]);
+  }, [sessionCatalog]);
   const [activeChatTabId, setActiveChatTabId] = useState<string | null>(null);
   const activeChatTabIdRef = useRef<string | null>(null);
   activeChatTabIdRef.current = activeChatTabId;
@@ -1550,30 +1551,6 @@ export function AppShell() {
     router.replace(typeof window !== "undefined" ? window.location.pathname : "/", { scroll: false });
   }, [router, isMobile, translate]);
 
-  // Client-built transient SessionInfo (new session / fork) lacks the
-  // server-computed projectKey, which the same-project check in
-  // handleCwdChange relies on. Hydrate it from the session list so switching
-  // worktrees right after creating a session doesn't close the chat.
-  const hydrateSelectedSession = useCallback((sessionId: string) => {
-    void fetch("/api/sessions", { cache: "no-store" })
-      .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : null))
-      .then((d) => {
-        const full = d?.sessions.find((s) => s.id === sessionId);
-        if (!full) return;
-        setSelectedSession((prev) => (
-          prev?.id === sessionId
-            ? { ...prev, ...full, transient: full.transient ?? false }
-            : prev
-        ));
-        setChatTabs((prev) => prev.map((t) => (t.id === sessionId && t.kind === "session" ? {
-          ...t,
-          title: getSessionDisplayTitle(full),
-          session: { ...t.session, ...full },
-        } : t)));
-      })
-      .catch(() => {});
-  }, []);
-
   // Every explicit open shares selection cleanup, pane routing and mobile navigation.
   const handlePinSession = useCallback((session: SessionInfo) => {
     handleSelectSession(session, false, undefined, undefined, true);
@@ -1611,9 +1588,8 @@ export function AppShell() {
     if (panelBeforeNewPageRef.current !== null) panelBeforeNewPageRef.current = false;
     setNewSessionCwd(null);
     setSelectedSession(session);
-    hydrateSelectedSession(session.id);
     router.replace(`?session=${encodeURIComponent(session.id)}`, { scroll: false });
-  }, [router, hydrateSelectedSession]);
+  }, [router]);
 
   const deliverSessionNotification = useCallback(({
     targetSession,
@@ -1786,7 +1762,6 @@ export function AppShell() {
 
     setRefreshKey((k) => k + 1);
     setChatTabs((prev) => openSessionInNewTab(prev, forkedSession, pane).tabs);
-    hydrateSelectedSession(newSessionId);
     if (!shouldFocus) return;
 
     activeNewSessionDraftKeyRef.current = null;
@@ -1799,7 +1774,7 @@ export function AppShell() {
     else setActiveChatTabId(newSessionId);
     setActiveChatPane(pane);
     router.replace(`?session=${encodeURIComponent(newSessionId)}`, { scroll: false });
-  }, [hydrateSelectedSession, router, selectedSession]);
+  }, [router, selectedSession]);
 
   /** Agents panel: a side chat not yet open opens beside the current chat (another pane, or a tab on phones). */
   const handleSelectFamilySession = useCallback((session: SessionInfo) => {

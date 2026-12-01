@@ -112,7 +112,6 @@ async function fetchEntries(dirPath: string): Promise<FileNode[]> {
     isDir: e.isDir,
     size: e.size,
     children: e.isDir ? [] : undefined,
-    loaded: !e.isDir,
   }));
 }
 
@@ -230,7 +229,7 @@ function TreeNode({
   t: Translate;
 }) {
   const FolderName = onOpenDirectory && node.isDir ? "button" : "span";
-  const open = !onOpenDirectory && expandedPaths.has(node.fullPath);
+  const open = node.isDir && !onOpenDirectory && expandedPaths.has(node.fullPath);
   const isRevealed = revealed?.path === node.fullPath || activePath === node.fullPath;
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -492,7 +491,7 @@ function TreeNode({
             </button>
         </span>
       </div>
-      {node.isDir && open && (
+      {open && (
         <div>
           {sortedChildren.map((child) => (
             <TreeNode

@@ -37,7 +37,7 @@ test("keeps chat scroll positions in page memory by session id", () => {
 
 test("parking an unsent draft is independent of historical session restoration", () => {
   const selectSession = callbackBody("handleSelectSession", "handleNewSession");
-  const newSession = callbackBody("handleNewSession", "hydrateSelectedSession");
+  const newSession = callbackBody("handleNewSession", "handlePinSession");
   assert.match(selectSession, /rekeyDraft\(activeDraftKey, parkedNewSessionDraftKey\(activeDraftCwd\)\)/);
   assert.match(newSession, /rekeyDraft\(parkedNewSessionDraftKey\(cwd\), draftKey\)/);
 });

@@ -76,6 +76,60 @@ for (const [component, prop, split] of [
   });
 }
 
+function catalogEffect(deps, scope) {
+  const effect = find(source, (node) => ts.isCallExpression(node) && node.expression.getText(source) === "useEffect"
+    && node.arguments[1]?.getText(source) === deps);
+  assert.ok(effect, `missing catalog effect: ${deps}`);
+  return execute(effect.arguments[0], scope);
+}
+
+test("switching tabs uses the existing catalog for the selected row only", () => {
+  const row = { id: "fork", name: "Fork title", projectKey: "/repo" };
+  let selected = { id: row.id, transient: true };
+  const select = catalogEffect("[selectedSessionId, sessionCatalog]", {
+    ...tabState, sessionCatalog: [row], selectedSessionId: row.id, Map: undefined,
+    setSelectedSession(update) { selected = update(selected); },
+    // No setChatTabs: switching focus must not synchronize background tabs.
+  });
+  select();
+  assert.deepEqual(selected, { ...row, transient: false });
+  const other = { id: "other" };
+  selected = other;
+  select();
+  assert.equal(selected, other, "a pending merge must not change the new selection");
+});
+
+test("a sidebar catalog change hydrates open tabs without moving focus", () => {
+  const created = { id: "created", cwd: "/repo/worktree", transient: true };
+  const fork = { ...created, id: "fork", name: "Source title", projectKey: "/known-root" };
+  const missing = { ...created, id: "not-listed" };
+  let tabs = tabState.openSessionInNewTab([], created).tabs;
+  tabs = tabState.openSessionInNewTab(tabs, fork, "secondary").tabs;
+  tabs = tabState.openSessionInNewTab(tabs, missing).tabs;
+  tabs = tabState.openSessionInNewTab(tabs, { ...created, id: "cwd-only" }).tabs;
+  const missingTab = tabs[2];
+  const sessionCatalog = [
+    { id: created.id, cwd: created.cwd, firstMessage: "First prompt", projectKey: "/repo" },
+    { id: fork.id, cwd: fork.cwd, name: "Fork title", relation: { kind: "side", parentSessionId: created.id } },
+    { id: "cwd-only", cwd: "/new-cwd" },
+  ];
+  const refresh = catalogEffect("[sessionCatalog]", {
+    ...tabState, sessionCatalog,
+    setChatTabs(update) { tabs = update(tabs); },
+  });
+  refresh();
+  assert.deepEqual(tabs.slice(0, 2).map((t) => [t.title, t.session.projectKey, t.session.transient]), [
+    ["First prompt", "/repo", false], ["Fork title", "/known-root", false],
+  ]);
+  assert.deepEqual(tabs.map((t) => t.projectKey), ["/repo", "/known-root", missing.cwd, "/new-cwd"]);
+  assert.equal(tabs[1].pane, "secondary");
+  assert.equal(tabs[1].session.relation, sessionCatalog[1].relation);
+  assert.equal(tabs[2], missingTab);
+  const hydrated = tabs;
+  refresh();
+  assert.equal(tabs, hydrated);
+});
+
 function familySwitchScope(tabs, primary, result) {
   const scope = {
     ...tabState,

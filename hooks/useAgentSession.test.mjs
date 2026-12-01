@@ -107,9 +107,9 @@ test("stopped and unsettled-family runs refresh the UI but never play the done s
   const useCallback = (fn) => fn;
   const noop = () => {};
   const onAgentEnd = new Function("useCallback", "setRefreshKey", "setExplorerRefreshKey",
-    "selectedSession", "hydrateSelectedSession", "isAutoSessionTitleEnabled", "shouldShowBrowserNotification",
+    "selectedSession", "isAutoSessionTitleEnabled", "shouldShowBrowserNotification",
     "deliverSessionNotification", "translate", "setFinishedWhileHidden", `${browser}; return handleAgentEnd;`)(
-    useCallback, () => refreshes++, noop, null, noop, () => false, () => true,
+    useCallback, () => refreshes++, noop, null, () => false, () => true,
     () => notifications++, (key) => key, noop,
   );
   const end = new Function("useCallback", "completionNotificationsEnabled", "soundEnabledRef",
@@ -436,7 +436,7 @@ test("stale fresh-session completion cannot replace the active composer", () => 
   );
   const newSessionSource = appShellSource.slice(
     appShellSource.indexOf("  const handleNewSession = useCallback"),
-    appShellSource.indexOf("  // Client-built transient SessionInfo"),
+    appShellSource.indexOf("  const handlePinSession = useCallback"),
   );
   const createdSource = appShellSource.slice(
     appShellSource.indexOf("  const handleSessionCreated = useCallback"),

@@ -71,6 +71,7 @@ try {
   ]);
   const toolResult = message("result", "call", "toolResult", [{ type: "text", text: "E2E tool output" }]);
   Object.assign(toolResult.message, { toolCallId: "t1", toolName: "bash", isError: false });
+  writeFileSync(join(project, "report.html"), `<h1>Preview ready</h1><!--${"x".repeat(300 * 1024)}-->`);
   const richEntries = [
     message("user", null, "user", "Render **E2E markdown**"),
     message("call", "user", "assistant", [
@@ -89,7 +90,7 @@ try {
         "E2E final answer\n```js\nconsole.log('E2E code');\n```\n\n"
         + "E2E answer paragraph.\n\n".repeat(20)
         + "## E2E reading position\n\n"
-        + "E2E answer paragraph.\n\n".repeat(20),
+        + "E2E answer paragraph.\n\n".repeat(20) + "[report](./report.html)",
       },
     ]),
   ];
@@ -151,6 +152,23 @@ try {
     await delay(250);
   }
 
+  browser = await chromium.launch();
+  page = await browser.newPage({ locale: "en-US" });
+  const htmlReadOffsets = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/report.html") && url.searchParams.get("type") === "read") htmlReadOffsets.push(Number(url.searchParams.get("offset")));
+  });
+  await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("link", { name: "report", exact: true }).click();
+  await page.frameLocator('iframe[sandbox="allow-scripts"]').getByRole("heading", { name: "Preview ready" }).waitFor();
+  assert.deepEqual([...new Set(htmlReadOffsets)], [0], "served HTML must not prefetch source chunks");
+  await page.getByRole("button", { name: "Source", exact: true }).click();
+  await page.locator(".file-source-line-content").filter({ hasText: "-->" }).waitFor();
+  assert.ok(htmlReadOffsets.includes(256 * 1024), "switching to Source loads the remaining text");
+  await page.close();
+  console.log("PASS: served HTML needs only the first source chunk, Source loads the remainder");
+
   const detail = await api(`/api/sessions/${LONG}?deferThinking=1&deferMedia=1`);
   assert.deepEqual(detail.context.entryIds, ids(4950, 5000));
   assert.equal(detail.context.messages.length, 50);
@@ -180,7 +198,6 @@ try {
   assert.equal(compacted.context.messages.some((entry) => entry.role === "user"), false);
   console.log("PASS: bounded history, branch context, pagination root, and API errors");
 
-  browser = await chromium.launch();
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
     context = await browser.newContext({ viewport, locale: "en-US" });
     await context.tracing.start({ screenshots: true, snapshots: true });

@@ -6,8 +6,10 @@ media it references by relative path load from the project, `../` included.
 
 ## How it works
 
-1. The viewer asks `POST /api/html-preview { path }` for a URL. The file must lie
-   inside an allowed root (`lib/file-access.ts`) after symlinks resolve.
+1. On a fresh open the viewer reads one source chunk for the file version and size,
+   then asks `POST /api/html-preview { path }` for a URL; it does not wait for
+   the remaining source chunks. The file must lie inside an allowed root
+   (`lib/file-access.ts`) after symlinks resolve.
 2. The server picks the grant root (`chooseHtmlPreviewRoot`, `lib/html-preview.ts`):
    the git checkout holding the file when an allowed root covers it, otherwise
    the narrowest allowed root holding it. Never wider than an allowed root.
