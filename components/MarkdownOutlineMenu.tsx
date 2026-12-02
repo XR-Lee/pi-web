@@ -94,10 +94,6 @@ export function MarkdownOutlineMenu({
         aria-label={t("i18n.outline")}
         title={t("i18n.outline")}
         onClick={() => setOpen((current) => !current)}
-        style={{
-          background: open ? "var(--bg-selected)" : "transparent",
-          color: open ? "var(--text)" : "var(--text-muted)",
-        }}
       >
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M8 6h13" />

@@ -2104,7 +2104,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
               setDeleteConfirm({ kind: "selection", x: rect.right - 150, y: rect.bottom + 2 });
             }}>{t("sidebar.delete")}</button>
           </div>
-          <ToolbarIconButton onClick={() => { if (!selectionBusy) { setSelection(null); setDeleteConfirm(null); } }} title={t("sidebar.cancel")} color="var(--text-muted)">
+          <ToolbarIconButton onClick={() => { if (!selectionBusy) { setSelection(null); setDeleteConfirm(null); } }} title={t("sidebar.cancel")} color="var(--text-dim)">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
           </ToolbarIconButton>
         </div>
@@ -2387,7 +2387,7 @@ export function SessionSidebar({ selectedSessionId, visibleSessionIds, onSelectS
                           createSessionForCwd(workspaceCwd);
                         }}
                         title={t("sidebar.newSessionTitle", { path: workspaceCwd })}
-                        color="var(--text-muted)"
+                        color="var(--text-dim)"
                         className="workspace-new-session"
                         marginRight={6}
                       >

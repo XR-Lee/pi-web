@@ -2560,7 +2560,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     expandOutput={idx === messages.length - 1}
                     sessionId={session?.id ?? sessionIdRef.current ?? undefined}
                     writtenFiles={options.writtenFiles}
-                    writtenFilesLatest={idx > lastBoundaryIdx}
+                    latestTurn={idx > lastBoundaryIdx}
                     createdRoutines={options.createdRoutines}
                     turnDurationSeconds={options.turnDurationSeconds}
                     turnTiming={options.turnTiming}

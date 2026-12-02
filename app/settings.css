@@ -83,7 +83,7 @@
   border: 0;
   border-radius: var(--ui-radius-md);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
   font-size: 20px;
   line-height: 1;

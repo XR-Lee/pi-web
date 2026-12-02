@@ -188,8 +188,8 @@ interface Props {
    * final answer text-only.
    */
   writtenFiles?: WrittenFile[];
-  /** The written files belong to the session's last turn ("this turn", with Review). */
-  writtenFilesLatest?: boolean;
+  /** The message is in the session's last turn: its written files are "this turn" (with Review), and touch keeps its answer actions shown. */
+  latestTurn?: boolean;
   /** Routines the turn created or updated, shown as chips like the written files. */
   createdRoutines?: CreatedRoutine[];
   questionAnswers?: ReadonlyMap<string, string | null>;
@@ -288,7 +288,7 @@ function haveSameRelevantToolEntries<T>(
 
 export { MessageNoticeContext } from "./ExportImage";
 
-export const MessageView = memo(function MessageView({ message, modelName, isStreaming, toolResults, cwd, onOpenFile, onOpenSession, entryId, forkEntryId, searchBlock, searchTarget, onFork, forking, prevAssistantEntryId, onEditContent, onCancelEdit, isEditing, isTurnEnd, expandOutput, sessionId, writtenFiles, writtenFilesLatest, createdRoutines, questionAnswers, activeQuestionId, onAnswer, turnDurationSeconds, turnTiming, isProcess, steered, toolsNotRun, toolClocks, continuePrompt, onContinue, onCompact, isCompacting, compactError }: Props) {
+export const MessageView = memo(function MessageView({ message, modelName, isStreaming, toolResults, cwd, onOpenFile, onOpenSession, entryId, forkEntryId, searchBlock, searchTarget, onFork, forking, prevAssistantEntryId, onEditContent, onCancelEdit, isEditing, isTurnEnd, expandOutput, sessionId, writtenFiles, latestTurn, createdRoutines, questionAnswers, activeQuestionId, onAnswer, turnDurationSeconds, turnTiming, isProcess, steered, toolsNotRun, toolClocks, continuePrompt, onContinue, onCompact, isCompacting, compactError }: Props) {
   if (message.role === "user" && message.routineRun) {
     return <RoutineRunView message={message} routineRun={message.routineRun} searchTarget={searchTarget} cwd={cwd} onOpenFile={onOpenFile} />;
   }
@@ -296,7 +296,7 @@ export const MessageView = memo(function MessageView({ message, modelName, isStr
     return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} forkEntryId={entryId ?? forkEntryId} onFork={onFork} forking={forking} prevAssistantEntryId={prevAssistantEntryId} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} modelName={modelName} isStreaming={isStreaming} toolResults={toolResults} cwd={cwd} onOpenFile={onOpenFile} onOpenSession={onOpenSession} isTurnEnd={isTurnEnd} sessionId={sessionId} entryId={entryId} searchBlock={searchBlock} writtenFiles={writtenFiles} writtenFilesLatest={writtenFilesLatest} createdRoutines={createdRoutines} questionAnswers={questionAnswers} activeQuestionId={activeQuestionId} onAnswer={onAnswer} turnDurationSeconds={turnDurationSeconds} turnTiming={turnTiming} isProcess={isProcess} steered={steered} toolsNotRun={toolsNotRun} toolClocks={toolClocks} continuePrompt={continuePrompt} onContinue={onContinue} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />;
+    return <AssistantMessageView message={message as AssistantMessage} modelName={modelName} isStreaming={isStreaming} toolResults={toolResults} cwd={cwd} onOpenFile={onOpenFile} onOpenSession={onOpenSession} isTurnEnd={isTurnEnd} sessionId={sessionId} entryId={entryId} searchBlock={searchBlock} writtenFiles={writtenFiles} latestTurn={latestTurn} createdRoutines={createdRoutines} questionAnswers={questionAnswers} activeQuestionId={activeQuestionId} onAnswer={onAnswer} turnDurationSeconds={turnDurationSeconds} turnTiming={turnTiming} isProcess={isProcess} steered={steered} toolsNotRun={toolsNotRun} toolClocks={toolClocks} continuePrompt={continuePrompt} onContinue={onContinue} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -342,7 +342,7 @@ export const MessageView = memo(function MessageView({ message, modelName, isStr
     && prev.expandOutput === next.expandOutput
     && prev.modelName === next.modelName
     && prev.writtenFiles === next.writtenFiles
-    && prev.writtenFilesLatest === next.writtenFilesLatest
+    && prev.latestTurn === next.latestTurn
     && prev.createdRoutines === next.createdRoutines
     && prev.activeQuestionId === next.activeQuestionId
     && prev.onAnswer === next.onAnswer
@@ -778,7 +778,7 @@ function AssistantMessageView({
   entryId,
   searchBlock,
   writtenFiles,
-  writtenFilesLatest,
+  latestTurn,
   createdRoutines,
   questionAnswers,
   activeQuestionId,
@@ -807,8 +807,8 @@ function AssistantMessageView({
   entryId?: string;
   searchBlock?: AssistantContentBlock;
   writtenFiles?: WrittenFile[];
-  /** The written files belong to the session's last turn ("this turn", with Review). */
-  writtenFilesLatest?: boolean;
+  /** The message is in the session's last turn: its written files are "this turn" (with Review), and touch keeps its answer actions shown. */
+  latestTurn?: boolean;
   createdRoutines?: CreatedRoutine[];
   questionAnswers?: ReadonlyMap<string, string | null>;
   activeQuestionId?: string | null;
@@ -883,6 +883,7 @@ function AssistantMessageView({
       ref={rootRef}
       data-message-role="assistant"
       data-entry-id={entryId}
+      data-latest-turn={latestTurn ? "" : undefined}
       className={isTurnEnd ? "is-turn-end" : undefined}
     >
       <div className="assistant-blocks">
@@ -988,7 +989,7 @@ function AssistantMessageView({
       )}
 
       {writtenFiles && writtenFiles.length > 0 && (
-        <TurnWrittenFiles files={writtenFiles} cwd={cwd} latest={writtenFilesLatest} onOpenFile={onOpenFile} />
+        <TurnWrittenFiles files={writtenFiles} cwd={cwd} latest={latestTurn} onOpenFile={onOpenFile} />
       )}
 
       {createdRoutines && createdRoutines.length > 0 && <TurnCreatedRoutines routines={createdRoutines} />}
@@ -1505,10 +1506,11 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
         {subagent && onOpenSession && (
           <button
             type="button"
+            data-step-action=""
             onClick={() => onOpenSession(subagent.sessionId)}
             title={t("subagent.open")}
             aria-label={t("subagent.open")}
-            style={{ width: 30, display: "grid", placeItems: "center", border: "none", background: "none", color: "var(--text-muted)", cursor: "pointer", flexShrink: 0 }}
+            style={{ width: 30, display: "grid", placeItems: "center", border: "none", background: "none", cursor: "pointer", flexShrink: 0 }}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
           </button>

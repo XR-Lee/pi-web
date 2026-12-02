@@ -1775,7 +1775,7 @@ button.session-stats-breakdown-row:focus-visible {
   border: none;
   border-radius: var(--ui-radius-sm);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
   transition: color var(--motion-fast), background var(--motion-fast), opacity var(--motion-fast);
 }
@@ -1785,13 +1785,12 @@ button.session-stats-breakdown-row:focus-visible {
   background: var(--bg-hover);
 }
 
-/* Pointer devices reveal copy buttons with their row; touch keeps them visible. */
-@media (hover: hover) {
-  .session-copy-btn { opacity: 0; }
-  .session-stats-text:hover .session-copy-btn,
-  .session-copy-btn:focus-visible,
-  .session-copy-btn[data-copied] { opacity: 1; }
-}
+/* Copy buttons show with their row: hover, or a tap on touch (touch browsers keep :hover after a tap).
+   Hidden ones take no taps, so a blind tap never copies. */
+.session-copy-btn { opacity: 0; pointer-events: none; }
+.session-stats-text:hover .session-copy-btn,
+.session-copy-btn:focus-visible,
+.session-copy-btn[data-copied] { opacity: 1; pointer-events: auto; }
 
 /* WebKit reports dvh/innerHeight without the status-bar strip for installed
    home-screen apps even though the layout still starts at the screen's top.
@@ -2777,24 +2776,21 @@ pre, code {
 .markdown-table-copy:focus-visible::before {
   background: var(--bg-hover);
 }
-/* Room for the chips, so they never sit on the last heading of a table that fits. */
-.markdown-table-block th:last-child {
-  padding-right: 86px;
-}
 /* A layout toggle shows its state in the content itself; pressed only lifts the icon, no fill. */
 .markdown-table-copy[aria-pressed="true"],
 .markdown-code-action[aria-pressed="true"] {
   color: var(--text);
 }
-@media (hover: hover) and (pointer: fine) {
-  .markdown-table-copy {
-    opacity: 0;
-  }
-  .markdown-table-block:hover .markdown-table-copy,
-  .markdown-table-copy:focus-visible,
-  .markdown-table-copy[data-copied] {
-    opacity: 1;
-  }
+/* Hover, or a tap on touch (touch browsers keep :hover after a tap); hidden chips take no taps. */
+.markdown-table-copy {
+  opacity: 0;
+  pointer-events: none;
+}
+.markdown-table-block:hover .markdown-table-copy,
+.markdown-table-copy:focus-visible,
+.markdown-table-copy[data-copied] {
+  opacity: 1;
+  pointer-events: auto;
 }
 .markdown-body th, .markdown-body td {
   max-width: 32em; /* long cells wrap; wide tables still scroll */
@@ -3076,15 +3072,15 @@ button.question-card-option:not(:disabled):hover {
   padding-right: 8px;
   cursor: pointer;
 }
-/* Row actions (copy command, open file) show with the row's hover or focus; touch keeps them. */
-@media (hover: hover) and (pointer: fine) {
-  [data-step-card] [data-step-action] {
-    opacity: 0;
-    transition: opacity var(--motion-fast);
-  }
-  [data-step-card] .step-head:is(:hover, :focus-within) [data-step-action] {
-    opacity: 1;
-  }
+/* Row actions (copy command, open file) show with the row's hover or focus (a tap on touch);
+   hidden ones take no taps. Touch also keeps them on an open row (below the list rules). */
+[data-step-card] [data-step-action] {
+  opacity: 0;
+  pointer-events: none;
+}
+[data-step-card] .step-head:is(:hover, :focus-within) [data-step-action] {
+  opacity: 1;
+  pointer-events: auto;
 }
 /* An expanded section under the header. */
 .step-body {
@@ -3309,13 +3305,15 @@ button.question-card-option:not(:disabled):hover {
 [data-step-action]:focus-visible {
   color: var(--text);
 }
-@media (hover: hover) and (pointer: fine) {
-  :is(.process-details-list, .step-flat) [data-step-action] {
-    opacity: 0;
-  }
-  :is(.process-details-list, .step-flat) [data-step-card]:hover [data-step-action],
-  :is(.process-details-list, .step-flat) [data-step-action]:focus-visible {
+:is(.process-details-list, .step-flat) [data-step-card]:hover [data-step-action],
+:is(.process-details-list, .step-flat) [data-step-action]:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media not ((hover: hover) and (pointer: fine)) {
+  [data-step-card] .step-head:has(> [aria-expanded="true"]) [data-step-action] {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -3409,14 +3407,18 @@ button.question-card-option:not(:disabled):hover {
 .process-details-list [data-message-text] .markdown-body li {
   margin: 1px 0;
 }
-@media (hover: hover) and (pointer: fine) {
-  .answer-copy-button {
-    opacity: 0;
-    pointer-events: none;
-  }
-
-  [data-message-role="assistant"]:hover .answer-copy-button,
-  [data-message-role="assistant"]:focus-within .answer-copy-button {
+/* Hover or focus (a tap on touch); touch keeps the latest answer's shown. */
+.answer-copy-button {
+  opacity: 0;
+  pointer-events: none;
+}
+[data-message-role="assistant"]:hover .answer-copy-button,
+[data-message-role="assistant"]:focus-within .answer-copy-button {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media not ((hover: hover) and (pointer: fine)) {
+  [data-message-role="assistant"][data-latest-turn] .answer-copy-button {
     opacity: 1;
     pointer-events: auto;
   }
@@ -3740,13 +3742,6 @@ button.question-card-option:not(:disabled):hover {
 .message-action-group:focus-within {
   opacity: 1 !important;
   pointer-events: auto !important;
-}
-@media (hover: none) {
-  /* Full opacity: the buttons are already --text-dim; fading them adds an unmeasured fourth gray. */
-  .message-action-group {
-    opacity: 1 !important;
-    pointer-events: auto !important;
-  }
 }
 
 .message-action-button {
@@ -4632,7 +4627,7 @@ html.dark ::highlight(file-find-current) {
   border: 0;
   border-radius: var(--ui-radius-md);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
   text-decoration: none;
 }
@@ -4643,6 +4638,7 @@ html.dark ::highlight(file-find-current) {
 }
 
 .file-viewer-icon-button[aria-pressed="true"],
+.file-viewer-icon-button[aria-expanded="true"],
 .ghost-icon-button[aria-pressed="true"],
 .ghost-icon-button[aria-expanded="true"] {
   background: var(--bg-selected);
@@ -4764,7 +4760,7 @@ button.file-outline-fold:hover {
   border: none;
   border-radius: var(--ui-radius-sm);
   background: none;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
 }
 
@@ -4774,8 +4770,8 @@ button.file-outline-fold:hover {
 }
 
 .ghost-icon-button:disabled {
-  color: var(--text-dim);
   cursor: default;
+  opacity: 0.55;
 }
 
 /* Read-only info dialogs (system prompt, tool definitions): fixed size, the body scrolls itself. */
@@ -5543,22 +5539,20 @@ span.token.table {
   }
 }
 
-/* Row actions (pin, open in new tab) rest at the row's text tier and answer their
-   own hover with a neutral fill (no accent: it marks state). */
+/* Row actions (pin, open in new tab) rest at the tier of the metadata they replace; only
+   their own hover lifts them (the row's hover would make the icons outweigh the title). */
 .session-row-pin,
 .session-row-open {
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   transition: opacity var(--motion-fast), background var(--motion-fast), color var(--motion-fast);
 }
 
-.session-list-row:is(:hover, :has([aria-current="page"])) :is(.session-row-pin, .session-row-open) {
-  color: var(--text);
-}
-
 @media (hover: hover) {
+  /* Stronger than --bg-hover: the hovered row already carries that fill. */
   :is(.session-row-pin, .session-row-open):hover {
     background: color-mix(in srgb, var(--text) 8%, transparent);
+    color: var(--text);
   }
 }
 
@@ -5815,7 +5809,7 @@ span.token.table {
   border: none;
   border-radius: var(--ui-radius-sm);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
 }
 
@@ -6437,7 +6431,7 @@ span.token.table {
   border: none;
   border-radius: var(--ui-radius-sm);
   background: none;
-  color: var(--text-muted);
+  color: var(--text-dim);
   cursor: pointer;
   transition: background var(--motion-fast), color var(--motion-fast);
 }
