@@ -341,8 +341,8 @@ export function ModelSelector({
           </svg>
         ) : null}
         <span className={variant === "field" ? "select-trigger-label" : undefined} style={variant === "field" ? undefined : { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.4 }}>{currentName}</span>
-        {/* The toolbar names state with lowercase ids (docs/ui.md); the menu uses the labels. */}
-        {currentLevel && <span className="model-selector-trigger-level">{currentLevel}</span>}
+        {/* Match the menu's display label (e.g. Medium, Extra) so the trigger and picker agree. */}
+        {currentLevel && <span className="model-selector-trigger-level">{levelLabel(currentLevel)}</span>}
         {variant === "field" && (
           <svg className="select-trigger-chevron" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="m6 9 6 6 6-6" />

@@ -459,7 +459,7 @@ test("groups model and effort on the dock and folds rare controls", () => {
   ));
   const attach = html.indexOf('aria-label="Attach files"');
   const model = html.indexOf(">GPT Test<");
-  const effort = html.indexOf('class="model-selector-trigger-level">high<');
+  const effort = html.indexOf('class="model-selector-trigger-level">High<');
   const context = html.indexOf("360k / 500k");
   const more = html.indexOf("More controls");
   const send = html.indexOf('aria-label="Send"');
@@ -487,7 +487,7 @@ test("effort rides on the model trigger and stays available while streaming", ()
     }),
   ));
   const html = render(["low", "high"]);
-  assert.match(html, /<button[^>]*role="combobox"(?![^>]*disabled)[^>]*>[\s\S]*?>GPT Test<\/span><span class="model-selector-trigger-level">high<\/span>/, "the toolbar shows the lowercase id (docs/ui.md)");
+  assert.match(html, /<button[^>]*role="combobox"(?![^>]*disabled)[^>]*>[\s\S]*?>GPT Test<\/span><span class="model-selector-trigger-level">High<\/span>/, "the toolbar uses the same display label as the menu");
   assert.doesNotMatch(render(["off"]), /model-selector-trigger-level/, "a model without effort levels shows its name only");
   assert.doesNotMatch(html, /Change tool preset/);
   assert.doesNotMatch(html, /Compact context/);

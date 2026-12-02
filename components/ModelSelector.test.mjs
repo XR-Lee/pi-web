@@ -41,7 +41,7 @@ function picker(props, { fine = false } = {}) {
     (name) => name === "react" ? hooks
       : name === "./MenuCheck" ? { MenuCheck: ({ checked }) => checked ? React.createElement("check") : null }
       : name === "@/lib/menu-flyout" ? flyoutModule.exports
-      : name === "@/lib/thinking-levels" ? { THINKING_LEVEL_LABELS: { low: "Low", medium: "Medium", high: "High" } }
+      : name === "@/lib/thinking-levels" ? { THINKING_LEVEL_LABELS: { low: "Low", medium: "Medium", high: "High", xhigh: "Extra" } }
       : name === "@/hooks/useI18n" ? { useI18n: () => ({ t: (key) => key }) }
       : jsxRuntime, loaded, loaded.exports,
     fakeWindow,
@@ -173,7 +173,15 @@ const text = (node) => typeof node === "string" ? node : Array.isArray(node) ? n
 
 test("one trigger names the model and its effort; each row shows the level a pick applies", () => {
   const { state } = effortPicker();
-  assert.equal(state.level(), "high", "the toolbar shows the lowercase id (docs/ui.md)");
+  assert.equal(state.level(), "High", "the toolbar uses the same display label as the menu");
+  const { state: extraState } = effortPicker({
+    thinking: {
+      levels: () => ["low", "xhigh"],
+      levelFor: () => "xhigh",
+      onChange() {},
+    },
+  });
+  assert.equal(extraState.level(), "Extra", "mapped effort ids like xhigh show their display label");
   state.click();
   const rows = state.options().map(text);
   assert.deepEqual(rows, ["AlphaHigh", "BetaLow", "Gamma"], "menu rows use the labels; a model without levels shows none");
