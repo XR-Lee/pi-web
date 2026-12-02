@@ -29,6 +29,7 @@ import {
 } from "@/lib/file-fuzzy";
 import { getMarkdownListContinuation } from "@/lib/markdown-list-continuation";
 import { buildQuotedPrompt, joinQuotedDraft, splitQuotedPrompt, trimQuoteText, type Quote } from "@/lib/quoted-selection";
+import { buildSkillPrompt, joinSkillDraft, splitSkillPrefix } from "@/lib/slash-display";
 import { MenuCheck } from "./MenuCheck";
 import { ConfigButton } from "./SettingsUi";
 import { QuoteCard } from "./QuoteCard";
@@ -536,6 +537,31 @@ function imageToDraftImage(image: AttachedImage): ChatDraftImage {
   return { data: image.data, mimeType: image.mimeType };
 }
 
+function splitComposerDraft(
+  text: string,
+  options?: { allowBareFinal?: boolean },
+): { skills: string[]; quotes: Quote[]; message: string } {
+  const { skills, rest } = splitSkillPrefix(text, options);
+  const { quotes, message } = splitQuotedPrompt(rest);
+  return { skills, quotes, message };
+}
+
+function joinComposerDraft(skills: readonly string[], quotes: Quote[], value: string): string {
+  return joinSkillDraft(skills, joinQuotedDraft(quotes, value));
+}
+
+function buildComposerPrompt(skills: readonly string[], quotes: Quote[], message: string): string {
+  return buildSkillPrompt(skills, buildQuotedPrompt(quotes, message));
+}
+
+function mergeSkillLists(primary: readonly string[], secondary: readonly string[]): string[] {
+  const merged = [...primary];
+  for (const name of secondary) {
+    if (!merged.includes(name)) merged.push(name);
+  }
+  return merged;
+}
+
 function draftImageToAttachedImage(image: ChatDraftImage): AttachedImage {
   return {
     ...image,
@@ -734,9 +760,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   // Explains a no-op Enter during a queue-less busy run; cleared by typing or the run ending.
   const [sendHeld, setSendHeld] = useState(false);
   const menuId = useId();
-  // Drafts store quotes as leading <quote> blocks of the value; the composer keeps them apart.
-  const [initialDraft] = useState(() => splitQuotedPrompt(draftKey ? getDraft(draftKey)?.value ?? "" : ""));
+  // Drafts store attached skills and quotes as leading prefixes of the value; the composer keeps them apart.
+  const [initialDraft] = useState(() => splitComposerDraft(draftKey ? getDraft(draftKey)?.value ?? "" : ""));
   const [value, setValue] = useState(initialDraft.message);
+  const [attachedSkills, setAttachedSkills] = useState<string[]>(initialDraft.skills);
+  const attachedSkillsRef = useRef(attachedSkills);
+  attachedSkillsRef.current = attachedSkills;
   const [quotes, setQuotes] = useState<Quote[]>(initialDraft.quotes);
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
@@ -758,7 +787,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
   ));
   const trimmedValue = value.trimStart();
-  const bashMode = attachedImages.length === 0 && quotes.length === 0 && trimmedValue.startsWith("!");
+  const bashMode = attachedImages.length === 0 && quotes.length === 0 && attachedSkills.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [cursorPosition, setCursorPosition] = useState<number | null>(null);
@@ -865,7 +894,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       const ta = textareaRef.current;
       const restoreKey = draftKeyRef.current;
       const restoreEpoch = imageProcessEpochRef.current;
-      const canRestore = () => quotesRef.current.length === 0 && canRestoreUserMessage(ta ? ta.value : valueRef.current, attachedImagesRef.current.length, pendingImageCountRef.current);
+      const canRestore = () => attachedSkillsRef.current.length === 0 && quotesRef.current.length === 0 && canRestoreUserMessage(ta ? ta.value : valueRef.current, attachedImagesRef.current.length, pendingImageCountRef.current);
       if (!canRestore()) return false;
 
       const restoredText = getUserMessageText(message);
@@ -873,11 +902,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       // Refuse late media after typing, switching drafts, or unmounting.
       if (draftKeyRef.current !== restoreKey || imageProcessEpochRef.current !== restoreEpoch || !canRestore() || !accept()) return false;
       const restoredImages = draftImagesToAttachedImages(draftImages);
-      const restored = splitQuotedPrompt(restoredText);
+      const restored = splitComposerDraft(restoredText, { allowBareFinal: true });
       valueRef.current = restored.message;
+      attachedSkillsRef.current = restored.skills;
       quotesRef.current = restored.quotes;
       attachedImagesRef.current = restoredImages;
       setValue(restored.message);
+      setAttachedSkills(restored.skills);
       setQuotes(restored.quotes);
       setAtQuery(null);
       setHistoryMenuOpen(false);
@@ -885,7 +916,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         prev.forEach(revokeImagePreview);
         return restoredImages;
       });
-      if (restoreKey) setDraft(restoreKey, { value: restoredText, images: draftImages });
+      if (restoreKey) setDraft(restoreKey, { value: joinComposerDraft(restored.skills, restored.quotes, restored.message), images: draftImages });
       requestAnimationFrame(() => {
         if (!ta) return;
         ta.focus();
@@ -919,7 +950,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       }
 
       const currentDraft = {
-        value: joinQuotedDraft(quotesRef.current, valueRef.current),
+        value: joinComposerDraft(attachedSkillsRef.current, quotesRef.current, valueRef.current),
         images: attachedImagesRef.current.map(imageToDraftImage),
       };
       const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [] };
@@ -933,11 +964,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       if (unchanged) return;
 
       const movedImages = draftImagesToAttachedImages(moved.images);
-      const movedText = splitQuotedPrompt(moved.value);
+      const movedText = splitComposerDraft(moved.value);
       valueRef.current = movedText.message;
+      attachedSkillsRef.current = movedText.skills;
       quotesRef.current = movedText.quotes;
       attachedImagesRef.current = movedImages;
       setValue(movedText.message);
+      setAttachedSkills(movedText.skills);
       setQuotes(movedText.quotes);
       setAttachedImages((current) => {
         current.forEach(revokeImagePreview);
@@ -961,7 +994,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       const restoredDraft = mergeRestoredSubmissionDraft(
         text,
         images,
-        targetsCurrentComposer ? joinQuotedDraft(quotesRef.current, valueRef.current) : (storedDraft?.value ?? ""),
+        targetsCurrentComposer ? joinComposerDraft(attachedSkillsRef.current, quotesRef.current, valueRef.current) : (storedDraft?.value ?? ""),
         targetsCurrentComposer
           ? attachedImagesRef.current.map(imageToDraftImage)
           : (storedDraft?.images ?? []),
@@ -972,16 +1005,22 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       if (destinationDraftKey) setDraft(destinationDraftKey, restoredDraft);
       if (!targetsCurrentComposer) return;
       const restoredImages = draftImagesToAttachedImages(restoredDraft.images);
-      const restoredText = splitQuotedPrompt(restoredDraft.value);
-      const submitted = splitQuotedPrompt(text);
+      const restoredText = splitComposerDraft(restoredDraft.value);
+      const submitted = splitComposerDraft(text, { allowBareFinal: true });
       // Session promotion can rekey this composer before React flushes the
       // functional updates below, so update the imperative snapshot first.
       valueRef.current = restoredText.message;
+      attachedSkillsRef.current = restoredText.skills;
       quotesRef.current = restoredText.quotes;
       attachedImagesRef.current = restoredImages;
       setValue((current) => {
         const restored = mergeRestoredSubmissionText(submitted.message, current);
         valueRef.current = restored;
+        return restored;
+      });
+      setAttachedSkills((current) => {
+        const restored = mergeSkillLists(submitted.skills, current);
+        attachedSkillsRef.current = restored;
         return restored;
       });
       setQuotes((current) => {
@@ -1129,6 +1168,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     historyStashRef.current = null;
     valueRef.current = "";
     setValue("");
+    attachedSkillsRef.current = [];
+    setAttachedSkills([]);
     quotesRef.current = [];
     setQuotes([]);
     setAtQuery(null);
@@ -1142,14 +1183,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   useEffect(() => {
     if (!draftKey || draftKeyRef.current !== draftKey) return;
-    const draftValue = joinQuotedDraft(quotes, value);
+    const draftValue = joinComposerDraft(attachedSkills, quotes, value);
     const persisted = setDraft(draftKey, {
       value: draftValue,
       images: attachedImages.map(imageToDraftImage),
     });
     setDraftPersistenceFailed(!persisted);
     onDraftChange?.(draftKey, draftValue, attachedImages.length);
-  }, [attachedImages, draftKey, onDraftChange, quotes, value]);
+  }, [attachedImages, attachedSkills, draftKey, onDraftChange, quotes, value]);
 
   useEffect(() => {
     const previousDraftKey = draftKeyRef.current;
@@ -1157,7 +1198,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
     if (previousDraftKey) {
       setDraft(previousDraftKey, {
-        value: joinQuotedDraft(quotesRef.current, valueRef.current),
+        value: joinComposerDraft(attachedSkillsRef.current, quotesRef.current, valueRef.current),
         images: attachedImagesRef.current.map(imageToDraftImage),
       });
     }
@@ -1166,13 +1207,15 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     draftKeyRef.current = draftKey;
     argumentDismissedRef.current = false;
     const nextValue = draft?.value ?? "";
-    const nextText = splitQuotedPrompt(nextValue);
+    const nextText = splitComposerDraft(nextValue);
     const nextImages = draftImagesToAttachedImages(draft?.images);
     imageProcessEpochRef.current += 1;
     valueRef.current = nextText.message;
+    attachedSkillsRef.current = nextText.skills;
     quotesRef.current = nextText.quotes;
     attachedImagesRef.current = nextImages;
     setValue(nextText.message);
+    setAttachedSkills(nextText.skills);
     setQuotes(nextText.quotes);
     setAtQuery(null);
     setHistoryMenuOpen(false);
@@ -1276,7 +1319,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, [builtinCommandPending]);
 
   const runBuiltinCommand = useCallback(async (msg: string): Promise<boolean> => {
-    if (isEditing || attachedImages.length || quotes.length || !msg.startsWith("/") || !onBuiltinCommand) return false;
+    if (isEditing || attachedImages.length || quotes.length || attachedSkills.length || !msg.startsWith("/") || !onBuiltinCommand) return false;
     if (builtinCommandPendingRef.current) return true;
     const textarea = textareaRef.current;
     builtinCommandFocusRef.current = textarea && document.activeElement === textarea
@@ -1296,13 +1339,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       builtinCommandPendingRef.current = false;
       setBuiltinCommandPending(false);
     }
-  }, [isEditing, attachedImages.length, quotes.length, clearInput, onBuiltinCommand]);
+  }, [isEditing, attachedImages.length, quotes.length, attachedSkills.length, clearInput, onBuiltinCommand]);
 
   const handleSend = useCallback(async () => {
     if (disabled) return;
     const msg = value.trim();
     if (exceedsAttachedImageSendLimit(attachedImages.length)) return;
-    const outgoing = buildQuotedPrompt(quotes, prependImageMentions(msg, mentionedImages));
+    const outgoing = buildComposerPrompt(attachedSkills, quotes, prependImageMentions(msg, mentionedImages));
     if (!outgoing && !attachedImages.length) return;
     onAudioUnlock?.();
     const builtinAllowed = !isStreaming || canRunBuiltinSlashCommandWhileStreaming(msg);
@@ -1313,7 +1356,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     onSend(outgoing, images);
     // Touch: dismiss the keyboard so the reply is readable; desktop keeps focus for follow-ups.
     if (window.matchMedia("(hover: none)").matches) (document.activeElement as HTMLElement | null)?.blur();
-  }, [disabled, value, quotes, attachedImages, mentionedImages, isStreaming, runBuiltinCommand, onSend, clearInput, onAudioUnlock]);
+  }, [disabled, value, attachedSkills, quotes, attachedImages, mentionedImages, isStreaming, runBuiltinCommand, onSend, clearInput, onAudioUnlock]);
 
   const slashQuery = !compact && value.startsWith("/") && !/\s/.test(value.slice(1))
     ? value.slice(1).toLowerCase()
@@ -1321,6 +1364,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const filteredSlashCommands = (() => {
     if (slashQuery === null) return [];
+    if (attachedSkills.length > 0) {
+      const attachedSet = new Set(attachedSkills);
+      const remainingSkills = (slashCommands ?? []).filter(
+        (command) => command.source === "skill" && command.name.startsWith("skill:") && !attachedSet.has(command.name.slice("skill:".length)),
+      );
+      return filterSlashCommands(remainingSkills, slashQuery, t);
+    }
     const builtinCommands = isStreaming
       ? BUILTIN_SLASH_COMMANDS.filter((command) => command.availableWhileStreaming)
       : BUILTIN_SLASH_COMMANDS;
@@ -1401,7 +1451,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     : t(slashQuery ? "chat.matches" : "chat.commands", { count: filteredSlashCommands.length });
   const hasInputText = Boolean(value.trim());
   const imageSendBlocked = exceedsAttachedImageSendLimit(attachedImages.length);
-  const hasAttachments = attachedImages.length > 0 || mentionedImages.length > 0 || quotes.length > 0;
+  const hasAttachments = attachedImages.length > 0 || mentionedImages.length > 0 || quotes.length > 0 || attachedSkills.length > 0;
   const canQueueStreamingMessage = !imageSendBlocked && (hasInputText || hasAttachments);
   const canSendMessage = !disabled && !imageSendBlocked && (hasInputText || hasAttachments);
   // Warn when images are attached but the selected model is known not to accept
@@ -1573,10 +1623,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, []);
 
   const applyHistoryInput = useCallback((historyText: string) => {
-    const { quotes: recalledQuotes, message: text } = splitQuotedPrompt(historyText);
+    const { skills: recalledSkills, quotes: recalledQuotes, message: text } = splitComposerDraft(historyText, { allowBareFinal: true });
     historyStashRef.current = null;
     valueRef.current = text;
     setValue(text);
+    attachedSkillsRef.current = recalledSkills;
+    setAttachedSkills(recalledSkills);
     quotesRef.current = recalledQuotes;
     setQuotes(recalledQuotes);
     setCursorPosition(text.length);
@@ -1587,6 +1639,23 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, []);
 
   const applySlashCommand = useCallback((command: SlashCommandPaletteItem) => {
+    if (command.source === "skill" && command.name.startsWith("skill:")) {
+      const skillName = command.name.slice("skill:".length);
+      if (skillName) {
+        const nextSkills = attachedSkillsRef.current.includes(skillName)
+          ? attachedSkillsRef.current
+          : [...attachedSkillsRef.current, skillName];
+        attachedSkillsRef.current = nextSkills;
+        setAttachedSkills(nextSkills);
+        valueRef.current = "";
+        setValue("");
+        setCursorPosition(0);
+        setSlashMenuOpen(false);
+        setSlashActiveIndex(0);
+        focusTextareaAt(textareaRef, 0);
+        return;
+      }
+    }
     const nextValue = `/${command.name} `;
     valueRef.current = nextValue;
     setValue(nextValue);
@@ -1622,23 +1691,23 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     if (isEditing) return;
     const msg = value.trim();
     if (exceedsAttachedImageSendLimit(attachedImages.length)) return;
-    const outgoing = buildQuotedPrompt(quotes, prependImageMentions(msg, mentionedImages));
+    const outgoing = buildComposerPrompt(attachedSkills, quotes, prependImageMentions(msg, mentionedImages));
     if (!outgoing && !attachedImages.length) return;
     onAudioUnlock?.();
-    if (!attachedImages.length && !quotes.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
+    if (!attachedImages.length && !quotes.length && !attachedSkills.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
       void runBuiltinCommand(msg);
       return;
     }
-    if (!attachedImages.length && !quotes.length && outgoing.startsWith("!")) {
+    if (!attachedImages.length && !quotes.length && !attachedSkills.length && outgoing.startsWith("!")) {
       clearInput();
       onSend(outgoing);
       return;
     }
     const streamingBehavior = mode === "steer" ? "steer" : "followUp";
     const images = attachedImages.length ? attachedImages : undefined;
-    if (msg.startsWith("/") && !quotes.length && onPromptWithStreamingBehavior) {
+    if (outgoing.startsWith("/") && !quotes.length && onPromptWithStreamingBehavior) {
       clearInput();
-      onPromptWithStreamingBehavior(msg, streamingBehavior, images);
+      onPromptWithStreamingBehavior(outgoing, streamingBehavior, images);
       return;
     }
     clearInput();
@@ -1647,7 +1716,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     } else if (mode === "followup" && onFollowUp) {
       onFollowUp(outgoing, images);
     }
-  }, [isEditing, value, quotes, attachedImages, mentionedImages, onBuiltinCommand, onPromptWithStreamingBehavior, onSend, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand]);
+  }, [isEditing, value, attachedSkills, quotes, attachedImages, mentionedImages, onBuiltinCommand, onPromptWithStreamingBehavior, onSend, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1753,7 +1822,15 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         }
       }
 
-      if (e.key === "ArrowUp" && !value && !isComposing && !isStreaming && inputHistory.length > 0) {
+      if (e.key === "Backspace" && !value && !isComposing && attachedSkillsRef.current.length > 0) {
+        e.preventDefault();
+        const next = attachedSkillsRef.current.slice(0, -1);
+        attachedSkillsRef.current = next;
+        setAttachedSkills(next);
+        return;
+      }
+
+      if (e.key === "ArrowUp" && !value && attachedSkillsRef.current.length === 0 && !isComposing && !isStreaming && inputHistory.length > 0) {
         e.preventDefault();
         setSlashMenuOpen(false);
         setAtMenuOpen(false);
@@ -2859,6 +2936,30 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               ))}
               {queuedFollowUp.map((text, i) => (
                 <QueuedMessageRow key={`followup-${i}`} kind="follow-up" text={text} action={queueCount === 1 ? recallQueueButton : undefined} />
+              ))}
+            </div>
+          )}
+          {attachedSkills.length > 0 && (
+            <div className="skill-chip-strip" role="list" aria-label={t("chat.skills")}>
+              {attachedSkills.map((skillName) => (
+                <span key={skillName} className="skill-chip" role="listitem">
+                  <span className="skill-chip-label">/skill:{skillName}</span>
+                  <button
+                    type="button"
+                    className="skill-chip-remove"
+                    aria-label={`${t("i18n.remove")} /skill:${skillName}`}
+                    title={`${t("i18n.remove")} /skill:${skillName}`}
+                    onClick={() => setAttachedSkills((prev) => {
+                      const next = prev.filter((item) => item !== skillName);
+                      attachedSkillsRef.current = next;
+                      return next;
+                    })}
+                  >
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true">
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+                </span>
               ))}
             </div>
           )}

@@ -41,7 +41,7 @@ import { CACHE_WARM_MESSAGE_TYPE, type CacheWarmDetails } from "@/lib/cache-keep
 import { CacheKeepaliveIcon } from "./CacheKeepaliveIcon";
 import { iconStroke } from "./iconStroke";
 import type { WrittenFile } from "@/lib/turn-written-files";
-import { skillExpansionBody, skillExpansionToCommand } from "@/lib/slash-display";
+import { parseSkillExpansion, skillExpansionToCommand } from "@/lib/slash-display";
 import type { SubagentToolDetails } from "@/lib/subagent-extension";
 import type {
   AgentMessage,
@@ -419,7 +419,7 @@ function UserMessageView({ message, cwd, onOpenFile, forkEntryId, onFork, forkin
   const { t, locale } = useI18n();
   const [hovered, setHovered] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expandedSkillIndex, setExpandedSkillIndex] = useState<number | null>(null);
   // Long bubbles fold instead of scrolling inside: a nested scroller traps touch scrolling.
   const [showAll, setShowAll] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
@@ -451,14 +451,18 @@ function UserMessageView({ message, cwd, onOpenFile, forkEntryId, onFork, forkin
       ? []
       : message.content.filter((b): b is ImageContent => b.type === "image");
 
-  const commandText = skillExpansionToCommand(content);
-  const commandSeparator = commandText?.search(/\s/) ?? -1;
-  const commandName = commandText
-    ? commandSeparator === -1 ? commandText : commandText.slice(0, commandSeparator)
-    : "";
-  const commandArgs = commandText && commandSeparator !== -1
-    ? commandText.slice(commandSeparator + 1)
-    : "";
+  const skillExpansion = parseSkillExpansion(content);
+  const commandText = skillExpansion ? skillExpansionToCommand(content) : null;
+  const commandArgs = skillExpansion?.args ?? "";
+  const commandArgsHasRichBlocks = Boolean(
+    commandArgs && (
+      commandArgs.startsWith("<quote")
+      || splitImageMentions(commandArgs).some((part) => part.type === "mention")
+    ),
+  );
+  const expandedSkill = skillExpansion && expandedSkillIndex !== null
+    ? skillExpansion.skills[expandedSkillIndex] ?? null
+    : null;
 
   const time = formatTime(message.timestamp, locale);
   const canFork = !!forkEntryId && !!onFork;
@@ -510,48 +514,55 @@ function UserMessageView({ message, cwd, onOpenFile, forkEntryId, onFork, forkin
             style={{ maxHeight: showAll ? undefined : USER_BUBBLE_MAX_HEIGHT }}
           >
           <div ref={bodyRef}>
-          {commandText ? (
+          {skillExpansion ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
               {imageBlocksNode}
               <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  onClick={() => setExpanded((prev) => !prev)}
-                  title={expanded ? t("i18n.collapse") : t("i18n.expand")}
-                  aria-expanded={expanded}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    flexShrink: 0,
-                    padding: 0,
-                    background: "none",
-                    border: "none",
-                    cursor: "pointer",
-                    color: "var(--accent)",
-                    fontFamily: "var(--font-chat)",
-                    fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
-                    textAlign: "left",
-                  }}
-                >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {commandName}
-                  </span>
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    style={{ flexShrink: 0, opacity: 0.75, transform: expanded ? "rotate(180deg)" : "none", transition: "transform var(--motion-fast)" }}
-                    aria-hidden="true"
-                  >
-                    <polyline points="6 9 12 15 18 9" />
-                  </svg>
-                </button>
-                {commandArgs && (
+                {skillExpansion.skills.map((skill, index) => {
+                  const isExpanded = expandedSkillIndex === index;
+                  return (
+                    <button
+                      key={`${skill.name}-${index}`}
+                      type="button"
+                      onClick={() => setExpandedSkillIndex((prev) => (prev === index ? null : index))}
+                      title={isExpanded ? t("i18n.collapse") : t("i18n.expand")}
+                      aria-expanded={isExpanded}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        flexShrink: 0,
+                        padding: 0,
+                        background: "none",
+                        border: "none",
+                        cursor: "pointer",
+                        color: "var(--accent)",
+                        fontFamily: "var(--font-chat)",
+                        fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+                        textAlign: "left",
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        /skill:{skill.name}
+                      </span>
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        style={{ flexShrink: 0, opacity: 0.75, transform: isExpanded ? "rotate(180deg)" : "none", transition: "transform var(--motion-fast)" }}
+                        aria-hidden="true"
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </button>
+                  );
+                })}
+                {commandArgs && !commandArgsHasRichBlocks && (
                   <span style={{
                     color: "var(--text)",
                     fontFamily: "var(--font-chat)",
@@ -567,8 +578,11 @@ function UserMessageView({ message, cwd, onOpenFile, forkEntryId, onFork, forkin
                   </span>
                 )}
               </div>
-              {expanded && (
-                <MarkdownBody className="markdown-user-message" cwd={cwd} onOpenFile={onOpenFile}>{skillExpansionBody(content) ?? content}</MarkdownBody>
+              {commandArgsHasRichBlocks && (
+                <UserTextWithMentions text={commandArgs} cwd={cwd} onOpenFile={onOpenFile} />
+              )}
+              {expandedSkill && (
+                <MarkdownBody className="markdown-user-message" cwd={cwd} onOpenFile={onOpenFile}>{expandedSkill.body}</MarkdownBody>
               )}
             </div>
           ) : (

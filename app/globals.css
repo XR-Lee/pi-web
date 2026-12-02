@@ -7028,6 +7028,64 @@ span.token.table {
 
 /* Quoted excerpts: one chip in the composer and in the sent message. A tinted
    surface instead of a fill so it reads on both the composer and the user bubble. */
+.skill-chip-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-input-composer > .skill-chip-strip {
+  padding: 2px 0 4px;
+}
+
+.skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 5px 2px 7px;
+  border-radius: var(--ui-radius-sm);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.skill-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-chip-remove {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity var(--motion-fast), background var(--motion-fast);
+}
+
+.skill-chip-remove:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.skill-chip-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .quote-card-strip {
   display: flex;
   flex-wrap: wrap;
@@ -7544,7 +7602,8 @@ html[data-panel-resizing] .chat-scroll-fade { mask-image: none; }
   .sidebar-top-icon,
   .workspace-new-session,
   .ghost-icon-button,
-  .file-tab-close:not(.chat-tab-close) {
+  .file-tab-close:not(.chat-tab-close),
+  .skill-chip-remove {
     position: relative;
   }
   /* The row action hides overflow to animate its width; the ring needs to escape it. */
@@ -7576,6 +7635,12 @@ html[data-panel-resizing] .chat-scroll-fade { mask-image: none; }
   /* 20px close: the tab label is on its left, the next header button 6px to its right. */
   .file-tab-close:not(.chat-tab-close)::after {
     inset: -10px -3px -10px -4px;
+  }
+  /* 16px chip remove: extend vertically and right to ~40px tall without overlapping the chip label or next chip (6px gap). */
+  .skill-chip-remove::after {
+    content: "";
+    position: absolute;
+    inset: -12px -5px -12px -4px;
   }
 
   /* Composer: dock rows (32px) grow 8px downward only; above them Send's ring takes over.

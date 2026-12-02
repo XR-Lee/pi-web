@@ -800,9 +800,9 @@ const OUTLINE_PREVIEW_LIMIT = 120;
 function cleanPromptPreviewText(text: string): string {
   const cmd = skillExpansionToCommand(text);
   if (cmd) return cmd;
-  const match = text.match(/<skill\s+name="([^"\n]+)"[^>]*>/i);
-  const res = match
-    ? `/skill:${match[1]} ${text.replace(/<skill[^>]*>[\s\S]*?<\/skill>/gi, "").replace(/^<skill[^>]*>[^\n]*/i, "").trim()}`.trimEnd()
+  const names = [...text.matchAll(/<skill\s+name="([^"\n]+)"[^>]*>/gi)].map((m) => `/skill:${m[1]}`);
+  const res = names.length
+    ? `${names.join(" ")} ${text.replace(/<skill[^>]*>[\s\S]*?<\/skill>/gi, "").replace(/<skill[^>]*>[^\n]*/gi, "").trim()}`.trimEnd()
     : text;
   return res.replace(/^(?:About this passage:\s*(?:>\s*)?|>\s*|[“"「『])/, "");
 }

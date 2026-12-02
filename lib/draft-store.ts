@@ -1,5 +1,6 @@
 import { MAX_ATTACHED_IMAGES } from "./image-attachments";
 import { joinQuotedDraft, splitQuotedPrompt } from "./quoted-selection";
+import { joinSkillDraft, skillExpansionToCommand, splitSkillPrefix } from "./slash-display";
 
 export interface ChatDraftImage {
   data: string;
@@ -172,14 +173,44 @@ export function clearAllDrafts(): void {
   }
 }
 
+function splitDraftParts(text: string, allowBareFinal: boolean) {
+  const { skills, rest } = splitSkillPrefix(text, { allowBareFinal });
+  const { quotes, message } = splitQuotedPrompt(rest);
+  return { skills, quotes, message };
+}
+
 export function mergeRestoredSubmissionText(submitted: string, current: string): string {
   if (!submitted.trim()) return current;
-  if (!current.trim()) return submitted;
-  // Quote blocks must stay leading, or they would no longer parse back into cards.
-  const a = splitQuotedPrompt(submitted);
-  const b = splitQuotedPrompt(current);
+  // Normalize bare `/skill:a` submissions and keep skill + quote prefixes leading so they parse back into chips/cards.
+  const a = splitDraftParts(submitted, true);
+  if (!current.trim()) {
+    return a.skills.length || a.quotes.length
+      ? joinSkillDraft(a.skills, joinQuotedDraft(a.quotes, a.message))
+      : submitted;
+  }
+  const b = splitDraftParts(current, false);
+  const skills = [...a.skills];
+  for (const name of b.skills) {
+    if (!skills.includes(name)) skills.push(name);
+  }
   const text = !a.message.trim() ? b.message : !b.message.trim() ? a.message : `${a.message}\n\n${b.message}`;
-  return joinQuotedDraft([...a.quotes, ...b.quotes], text);
+  return joinSkillDraft(skills, joinQuotedDraft([...a.quotes, ...b.quotes], text));
+}
+
+/**
+ * Normalize and merge recalled queue prompts in order, converting any SDK-expanded
+ * `<skill>` envelopes back to leading `/skill:` prefixes before combining them
+ * with quotes and other recalled items.
+ */
+export function mergeRecalledPromptTexts(texts: readonly string[]): string {
+  let merged = "";
+  for (const raw of texts) {
+    if (!raw) continue;
+    const normalized = skillExpansionToCommand(raw) ?? raw;
+    const draftForm = mergeRestoredSubmissionText(normalized, "");
+    merged = merged ? mergeRestoredSubmissionText(merged, draftForm) : draftForm;
+  }
+  return merged;
 }
 
 export function exceedsAttachedImageSendLimit(count: number): boolean {

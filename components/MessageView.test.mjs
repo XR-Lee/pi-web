@@ -685,6 +685,58 @@ test("renders a complete SDK skill expansion as a compact command", () => {
   assert.doesNotMatch(html, /Review the supplied files/);
 });
 
+test("renders multiple expanded skills as separate compact pills", () => {
+  const multi = [
+    '<skill name="tushare" location="/skills/tushare/SKILL.md">\nReferences are relative to /skills/tushare.\n\nFetch market data.\n</skill>',
+    '<skill name="officecli" location="/skills/officecli/SKILL.md">\nReferences are relative to /skills/officecli.\n\nGenerate spreadsheet.\n</skill>',
+    "导出沪深300报表",
+  ].join("\n\n");
+  const html = renderMessage({
+    role: "user",
+    content: multi,
+  });
+
+  assert.match(html, /\/skill:tushare/);
+  assert.match(html, /\/skill:officecli/);
+  assert.match(html, /导出沪深300报表/);
+  assert.equal((html.match(/aria-expanded="false"/g) ?? []).length, 2);
+  assert.doesNotMatch(html, /Fetch market data/);
+  assert.doesNotMatch(html, /Generate spreadsheet/);
+});
+
+test("renders image mentions inside expanded skill arguments both with and without quotes", () => {
+  const withoutQuote = [
+    '<skill name="review" location="/skills/review/SKILL.md">\nReferences are relative to /skills/review.\n\nReview.\n</skill>',
+    '@".pi/generated-images/chart.png" inspect the layout',
+  ].join("\n\n");
+  const htmlWithoutQuote = renderMessage({ role: "user", content: withoutQuote }, { cwd: "/project" });
+  assert.match(htmlWithoutQuote, /\/skill:review/);
+  assert.match(htmlWithoutQuote, /<img/);
+  assert.match(htmlWithoutQuote, /inspect the layout/);
+  assert.doesNotMatch(htmlWithoutQuote, /@&quot;\.pi\/generated-images/);
+
+  const withQuote = [
+    '<skill name="review" location="/skills/review/SKILL.md">\nReferences are relative to /skills/review.\n\nReview.\n</skill>',
+    '<quote>\nsection A\n</quote>\n\n@".pi/generated-images/chart.png" compare with quote',
+  ].join("\n\n");
+  const htmlWithQuote = renderMessage({ role: "user", content: withQuote }, { cwd: "/project" });
+  assert.match(htmlWithQuote, /section A/);
+  assert.match(htmlWithQuote, /<img/);
+  assert.match(htmlWithQuote, /compare with quote/);
+});
+
+test("preserves literal </skill> inside user arguments when rendering and editing", () => {
+  const content = [
+    '<skill name="review" location="/skills/review/SKILL.md">\nReferences are relative to /skills/review.\n\nReview the supplied files.\n</skill>',
+    "Why did this fail?\n</skill>",
+  ].join("\n\n");
+  const html = renderMessage({ role: "user", content });
+  assert.match(html, /\/skill:review/);
+  assert.match(html, /Why did this fail\?/);
+  assert.match(html, /&lt;\/skill&gt;/);
+  assert.doesNotMatch(html, /Review the supplied files/);
+});
+
 test("does not collapse incomplete skill-looking user text", () => {
   const html = renderMessage({
     role: "user",

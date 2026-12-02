@@ -58,6 +58,26 @@ test("steer while a mirror tool is running is sent once and answered after it", 
   assert.match(lastText(session), /steer-received:mango/);
 });
 
+test("expanded multi-skill steer waits for pi delivery so queue recall stays intact", async () => {
+  const { session } = await createSession(env);
+  const run = session.prompt("SCRIPT:longtool");
+  await until(() => session.messages.some((m: any) => m.role === "assistant" && m.content.some((c: any) => c.type === "toolCall")), 5000);
+  const multiSkillSteer = [
+    '<skill name="a" location="/skills/a/SKILL.md">\nReferences are relative to /skills/a.\n\nSkill A.\n</skill>',
+    '<skill name="b" location="/skills/b/SKILL.md">\nReferences are relative to /skills/b.\n\nSkill B.\n</skill>',
+    "queued-multi-skill",
+  ].join("\n\n");
+  await session.prompt(multiSkillSteer, { streamingBehavior: "steer" });
+  await sleep(100);
+  // Not sent immediately by the input hook, so recalling the queue drops it before agy ever sees it.
+  assert.equal(promptsWith("queued-multi-skill").length, 0);
+  const cleared = session.clearQueue();
+  assert.deepEqual(cleared.steering, [multiSkillSteer]);
+  await run;
+  await until(() => !session.isStreaming, 8000);
+  assert.equal(promptsWith("queued-multi-skill").length, 0);
+});
+
 test("agy crashes during a mirror wait: the error shows, no restart without new input", async () => {
   const { session } = await createSession(env);
   const run = session.prompt("SCRIPT:longtool");

@@ -18,7 +18,7 @@ import { missingCwdFromBody } from "@/lib/missing-cwd";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { AgentCommandError, EXTENSION_REPORTED_CODE, isPromptRejectedError, sendAgentCommand as postAgentCommand } from "@/lib/agent-client";
 import { clampThinkingLevelTo } from "@/lib/thinking-level";
-import { getDraft, getDraftEditTarget, rekeyDraft, restoreDraftSubmission, setDraft, setDraftEditTarget, type ChatDraft } from "@/lib/draft-store";
+import { getDraft, getDraftEditTarget, mergeRecalledPromptTexts, rekeyDraft, restoreDraftSubmission, setDraft, setDraftEditTarget, type ChatDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
 import type { ContextUsage, SessionStatsInfo } from "@/lib/pi-types";
@@ -648,7 +648,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const recalled = [...recalledQueuedPrompts(result?.steering), ...recalledQueuedPrompts(result?.followUp)];
     if (!recalled.length) return;
     restoreSubmission(
-      recalled.map((item) => item.text).filter(Boolean).join("\n\n"),
+      mergeRecalledPromptTexts(recalled.map((item) => item.text)),
       recalled.flatMap((item) => item.images).map((image) => ({ ...image, previewUrl: "" })),
       composerDraftKey,
     );

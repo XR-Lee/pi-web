@@ -24,7 +24,7 @@ function setup(focused = true) {
   document.activeElement = focused ? textarea : other;
   const pending = Promise.withResolvers();
   const scope = { document, textareaRef: { current: textarea }, builtinCommandPending: false, builtinCommandPendingRef: { current: false }, builtinCommandFocusRef: { current: null },
-    isEditing: false, attachedImages: [], quotes: [], attachedImagesRef: { current: [] }, valueRef: { current: "/compact" },
+    isEditing: false, attachedImages: [], quotes: [], attachedSkills: [], attachedImagesRef: { current: [] }, valueRef: { current: "/compact" },
     draftKeyRef: { current: undefined }, getBuiltinSlashCommand: () => true, holdIssuedCommand,
     canClearBuiltinCommandInput: () => false, clearInput() {}, onBuiltinCommand: () => pending.promise,
     setBuiltinCommandPending: (value) => { scope.builtinCommandPending = value; },

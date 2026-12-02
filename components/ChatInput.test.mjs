@@ -278,6 +278,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     ["file completion takes priority", { altKey: true }, { showAtMenu: true, atQuery: {} }, "file"],
     ["history selection takes priority", { altKey: true }, { showHistoryMenu: true }, "history"],
     ["empty input opens history", { key: "ArrowUp" }, { isStreaming: false }, "history menu"],
+    ["empty input with attached skills pops last skill on Backspace", { key: "Backspace" }, { isStreaming: false, attachedSkillsRef: { current: ["tushare", "officecli"] } }, "skill:tushare"],
     ["typed input keeps native cursor movement", { key: "ArrowUp" }, { isStreaming: false, value: "draft" }, "native"],
     ["multiline input keeps native cursor movement", { key: "ArrowUp" }, { isStreaming: false, value: "first\nsecond" }, "native"],
   ];
@@ -289,6 +290,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       isMobile: false, isStreaming: true,
       isShiftEnterToSend() { return false; },
       isComposingRef: { current: false }, lastCompositionEndAtRef: { current: 0 },
+      attachedSkillsRef: { current: [] }, setAttachedSkills(next) { action = `skill:${next.join(",")}`; },
       showHistoryMenu: false, inputHistory: ["previous"], historyActiveIndex: 0,
       historyStashRef: { current: null }, setHistoryActiveIndex() {}, setHistoryMenuOpen() { action = "history menu"; },
       showSlashMenu: false, slashItemCount: 1, argumentItems: null, argumentRequestRef: { current: null }, displayedSlashCommands: [{}], slashActiveIndex: 0,
@@ -325,8 +327,8 @@ test("a ! draft is sent as a command for either queued delivery mode, never stee
     for (const command of ["!pwd", "!!pwd"]) {
       const calls = [];
       script.runInNewContext({
-        mode, value: command, attachedImages: [], mentionedImages: [], quotes: [], isEditing: false,
-        exceedsAttachedImageSendLimit: () => false, buildQuotedPrompt: (_quotes, text) => text, prependImageMentions,
+        mode, value: command, attachedImages: [], mentionedImages: [], quotes: [], attachedSkills: [], isEditing: false,
+        exceedsAttachedImageSendLimit: () => false, buildComposerPrompt: (_skills, _quotes, text) => text, prependImageMentions,
         onAudioUnlock() {}, onBuiltinCommand: undefined, onPromptWithStreamingBehavior: undefined,
         onSend: (text) => calls.push(["command", text]), clearInput: () => calls.push(["clear"]),
         onSteer: () => calls.push(["steer"]), onFollowUp: () => calls.push(["followup"]),
@@ -334,6 +336,19 @@ test("a ! draft is sent as a command for either queued delivery mode, never stee
       assert.deepEqual(calls, [["clear"], ["command", command]]);
     }
   }
+});
+
+test("renders multiple attached skills from a saved draft as removable chips", () => {
+  const draftKey = "test:multi-skill-chips";
+  try {
+    setDraft(draftKey, { value: "/skill:tushare /skill:officecli 生成估值表", images: [] });
+    const html = renderToStaticMarkup(React.createElement(I18nProvider, null,
+      React.createElement(ChatInput, { draftKey, isStreaming: false, onSend() {} })));
+    assert.match(html, /class="skill-chip-strip"/);
+    assert.match(html, /\/skill:tushare/);
+    assert.match(html, /\/skill:officecli/);
+    assert.match(html, /生成估值表/);
+  } finally { clearDraft(draftKey); }
 });
 
 test("a running ! draft offers Send without a misleading steering menu", () => {

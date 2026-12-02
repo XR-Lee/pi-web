@@ -34,6 +34,7 @@ import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trus
 import { persistExplicitStartupPreferences, rememberModelThinkingLevel, type StartupSelection } from "./startup-preferences";
 import { notifySessionComplete } from "./web-push";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
+import { expandMultiSkillCommand } from "./skill-expansion";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, ExtensionUiContextLike } from "./pi-types";
 import { getModelToolEntries } from "./tool-declarations";
@@ -1233,7 +1234,11 @@ export class AgentSessionWrapper {
           if (!streamingBehavior) this.lastRunAborted = false;
           let prompt: Promise<void>;
           try {
-            prompt = this.inner.prompt(command.message as string, {
+            const promptMessage = expandMultiSkillCommand(
+              command.message as string,
+              this.inner.resourceLoader?.getSkills?.()?.skills ?? [],
+            );
+            prompt = this.inner.prompt(promptMessage, {
               ...(promptImages?.length ? { images: promptImages } : {}),
               ...(streamingBehavior ? { streamingBehavior } : {}),
               source: "rpc",
@@ -1553,13 +1558,21 @@ export class AgentSessionWrapper {
 
       case "steer": {
         const steerImages = command.images as PromptImage[] | undefined;
-        await this.inner.steer(command.message as string, steerImages?.length ? steerImages : undefined, { source: "rpc" });
+        const steerMessage = expandMultiSkillCommand(
+          command.message as string,
+          this.inner.resourceLoader?.getSkills?.()?.skills ?? [],
+        );
+        await this.inner.steer(steerMessage, steerImages?.length ? steerImages : undefined, { source: "rpc" });
         return null;
       }
 
       case "follow_up": {
         const followImages = command.images as PromptImage[] | undefined;
-        await this.inner.followUp(command.message as string, followImages?.length ? followImages : undefined, { source: "rpc" });
+        const followMessage = expandMultiSkillCommand(
+          command.message as string,
+          this.inner.resourceLoader?.getSkills?.()?.skills ?? [],
+        );
+        await this.inner.followUp(followMessage, followImages?.length ? followImages : undefined, { source: "rpc" });
         return null;
       }
 

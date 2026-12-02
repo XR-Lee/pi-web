@@ -134,9 +134,10 @@ export default function piAgyAcp(pi: ExtensionAPI) {
     const s = session;
     const turn = s?.activeTurn;
     const text = String(event.text ?? "").trim();
-    // Only plain text goes out early: templates/skills expand after this hook and images still
-    // need pi's normalisation, so those wait for pi's own delivery at the next boundary.
-    if (!s || !turn || turn.ended || !text || text.startsWith("/") || event.images?.length) return { action: "continue" };
+    // Only plain text goes out early: templates/skills expand after this hook (or as multi-skill
+    // envelopes before it) and images still need pi's normalisation, so those wait for pi's own
+    // delivery at the next boundary.
+    if (!s || !turn || turn.ended || !text || text.startsWith("/") || text.startsWith("<skill ") || event.images?.length) return { action: "continue" };
     const hash = inputHash(text);
     turn.delivered.push(hash);
     if (turn.pumping) turn.queue.push({ kind: "yield" });

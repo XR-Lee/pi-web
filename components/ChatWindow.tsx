@@ -52,6 +52,7 @@ import { LivePulseBeacon } from "./LivePulseBeacon";
 import { useI18n } from "@/hooks/useI18n";
 import { getForkSessionName } from "@/lib/session-display-title";
 import { clearDraft, getDraft, getDraftEditTarget, setDraft, setDraftEditTarget } from "@/lib/draft-store";
+import { skillExpansionToCommand } from "@/lib/slash-display";
 import { formatDuration } from "@/lib/i18n/format";
 import { useAgentSession, type AgentEndInfo, type AgentPhase, type BuiltinSlashCommandResult, type NoticeItem } from "@/hooks/useAgentSession";
 import { useDragDrop } from "@/hooks/useDragDrop";
@@ -656,16 +657,15 @@ function findFinalAssistantIndex(messages: AgentMessage[], userIdx: number, endI
 
 function getUserInputText(message: AgentMessage): string | null {
   if (message.role !== "user") return null;
-  if (typeof message.content === "string") {
-    const text = message.content.trim();
-    return text.length > 0 ? text : null;
-  }
-  const text = message.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("\n")
-    .trim();
-  return text.length > 0 ? text : null;
+  const raw = typeof message.content === "string"
+    ? message.content.trim()
+    : message.content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n")
+      .trim();
+  if (!raw) return null;
+  return skillExpansionToCommand(raw) ?? raw;
 }
 
 function lastStreamingBlock(message: AssistantMessage | null | undefined): AssistantContentBlock | undefined {
