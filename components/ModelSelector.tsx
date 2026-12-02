@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
+import { computeFlyoutStyle, hasFinePointer, isMousePointer, rectOf, type MenuRect } from "@/lib/menu-flyout";
 import { THINKING_LEVEL_LABELS } from "@/lib/thinking-levels";
 import { MenuCheck } from "./MenuCheck";
 
@@ -57,23 +58,6 @@ function levelLabel(level: string): string {
   return THINKING_LEVEL_LABELS[level as keyof typeof THINKING_LEVEL_LABELS] ?? level;
 }
 
-/** For the keyboard, which has no pointer of its own: a flyout where a mouse is the primary pointer. */
-function hasFinePointer(): boolean {
-  return window.matchMedia?.("(hover: hover) and (pointer: fine)").matches ?? true;
-}
-
-/** A mouse hovers and clicks rows; a finger or pen taps (touchscreen laptops have both). */
-function isMouse(event: { nativeEvent: Event }): boolean {
-  const type = (event.nativeEvent as PointerEvent).pointerType;
-  return type ? type === "mouse" : hasFinePointer();
-}
-
-type Rect = { top: number; right: number; bottom: number; left: number; width: number };
-const rectOf = (element: Element | null | undefined): Rect | null => {
-  const rect = element?.getBoundingClientRect();
-  return rect ? { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, width: rect.width } : null;
-};
-
 export function ModelSelector({
   options,
   providerNames = {},
@@ -99,9 +83,9 @@ export function ModelSelector({
   const listboxId = useId();
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [anchorRect, setAnchorRect] = useState<Rect | null>(null);
+  const [anchorRect, setAnchorRect] = useState<MenuRect | null>(null);
   // The row whose effort list is open, beside the menu (`flyout`) or in its place.
-  const [effort, setEffort] = useState<{ index: number; flyout: Rect | null; panel: Rect | null } | null>(null);
+  const [effort, setEffort] = useState<{ index: number; flyout: MenuRect | null; panel: MenuRect | null } | null>(null);
   const [effortActive, setEffortActive] = useState(-1);
   const locked = disabled || busy;
   const isValue = (option: ModelSelectorOption) => option.modelId === value?.modelId && option.provider === value?.provider;
@@ -384,20 +368,19 @@ export function ModelSelector({
         const horizontalPosition: CSSProperties = { left, width: "max-content", minWidth, maxWidth: viewportWidth - left - 8 };
 
         // Beside the menu, level with its row; flipped left or upward when the viewport ends.
-        let flyoutStyle: CSSProperties | null = null;
-        if (effortOpen && effort?.flyout && effort.panel) {
-          const row = effort.flyout;
-          const side: CSSProperties = effort.panel.right + 4 + FLYOUT_SPACE <= viewportWidth - 8
-            ? { left: effort.panel.right + 4 }
-            : { right: viewportWidth - effort.panel.left + 4 };
-          // The first level sits level with the row: up by the padding and the caption.
-          const top = row.top - 4 - FLYOUT_CAPTION;
-          const height = FLYOUT_CAPTION + 8 + openLevels!.length * 26;
-          const vertical: CSSProperties = top + height > viewportHeight - 8
-            ? { bottom: viewportHeight - row.bottom - 4 }
-            : { top };
-          flyoutStyle = { position: "fixed", ...side, ...vertical, zIndex: 501, minWidth: 140 };
-        }
+        const flyoutStyle = effortOpen && effort?.flyout && effort.panel
+          ? computeFlyoutStyle({
+            panel: effort.panel,
+            row: effort.flyout,
+            viewportWidth,
+            viewportHeight,
+            estimatedWidth: FLYOUT_SPACE,
+            estimatedHeight: FLYOUT_CAPTION + 8 + openLevels!.length * 26,
+            topOffset: FLYOUT_CAPTION,
+            minWidth: 140,
+            zIndex: 501,
+          })
+          : null;
 
         return (
           <>
@@ -526,13 +509,13 @@ function ModelOptionButton({ id, active, highlighted, label, level, hasEffort = 
       aria-selected={active}
       data-active={highlighted || undefined}
       onClick={onClick}
-      onPointerEnter={(event) => onActive?.(isMouse(event))}
+      onPointerEnter={(event) => onActive?.(isMousePointer(event))}
     >
       <span title={label} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
       {hasEffort ? (
         // Touch has no hover: the level side opens the effort list, the name picks the model.
         // A mouse click passes through, so the whole row picks.
-        <span className="model-selector-effort" onClick={(event) => { if (isMouse(event)) return; event.stopPropagation(); onEffort?.(); }}>
+        <span className="model-selector-effort" onClick={(event) => { if (isMousePointer(event)) return; event.stopPropagation(); onEffort?.(); }}>
           {level && <span className="model-selector-level">{level}</span>}
           {/* One trailing mark: the check on the current model, a chevron on the others. */}
           {active ? <MenuCheck checked /> : (

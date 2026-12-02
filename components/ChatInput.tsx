@@ -43,6 +43,7 @@ import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { CONFIGURED_TOOL_PRESET, type ToolPreset } from "@/lib/tool-presets";
 import { formatTokensK } from "@/lib/token-display";
 import { isShiftEnterToSend } from "@/lib/shift-enter-to-send-preference";
+import { computeFlyoutStyle, FLYOUT_CLOSE_DELAY_MS, hasFinePointer, isMousePointer, rectOf, type MenuRect } from "@/lib/menu-flyout";
 import { ModelSelector, type ModelSelectorOption, type ModelSelectorThinking } from "./ModelSelector";
 import { formatModelTiming, type ModelTiming } from "@/lib/model-timing";
 
@@ -740,8 +741,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
   const [controlsView, setControlsView] = useState<"root" | "tools" | "compact">("root");
+  const [controlsFlyout, setControlsFlyout] = useState<{ panel: MenuRect; row: MenuRect } | null>(null);
+  const [controlsDrillMinWidth, setControlsDrillMinWidth] = useState<number | null>(null);
   const [imageMenuOpen, setImageMenuOpen] = useState(false);
   const [attachView, setAttachView] = useState<"root" | "snippets">("root");
+  const [attachFlyout, setAttachFlyout] = useState<{ panel: MenuRect; row: MenuRect } | null>(null);
+  const [attachDrillMinWidth, setAttachDrillMinWidth] = useState<number | null>(null);
   const snippetGroups = groupNotesByTag((useNotes() ?? []).filter((note) => note.kind === "phrase"));
   const hasAttachMenu = Boolean(onOpenImageGeneration) || snippetGroups.length > 0;
   const [controlsMenuOpen, setControlsMenuOpen] = useState(false);
@@ -794,7 +799,15 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   // The near-full reminder above the composer, dismissed per session until it drops below the line.
   const [contextTrayDismissed, setContextTrayDismissed] = useState(false);
   const imageMenuRef = useRef<HTMLDivElement>(null);
+  const attachMenuPanelRef = useRef<HTMLDivElement>(null);
+  const attachFlyoutRef = useRef<HTMLDivElement>(null);
+  const attachSnippetsTriggerRef = useRef<HTMLButtonElement>(null);
+  const attachFlyoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const controlsMenuRef = useRef<HTMLDivElement>(null);
+  const controlsMenuPanelRef = useRef<HTMLDivElement>(null);
+  const controlsFlyoutRef = useRef<HTMLDivElement>(null);
+  const controlsToolsTriggerRef = useRef<HTMLButtonElement>(null);
+  const controlsFlyoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendMenuRef = useRef<HTMLDivElement>(null);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const historyMenuRef = useRef<HTMLDivElement>(null);
@@ -1964,10 +1977,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       const target = e.target as Node;
       if (imageMenuRef.current && !imageMenuRef.current.contains(target)) {
         setImageMenuOpen(false);
+        setAttachView("root");
+        setAttachFlyout(null);
       }
       if (controlsMenuRef.current && !controlsMenuRef.current.contains(target)) {
         setControlsMenuOpen(false);
         setControlsView("root");
+        setControlsFlyout(null);
       }
       if (sendMenuRef.current && !sendMenuRef.current.contains(target)) {
         setSendMenuOpen(false);
@@ -2050,15 +2066,139 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       <path d="M4 2.5 6.5 5 4 7.5" />
     </svg>
   );
+  const cancelAttachFlyoutClose = useCallback(() => {
+    if (attachFlyoutTimerRef.current !== null) {
+      clearTimeout(attachFlyoutTimerRef.current);
+      attachFlyoutTimerRef.current = null;
+    }
+  }, []);
+
+  const closeAttachFlyout = useCallback(() => {
+    cancelAttachFlyoutClose();
+    setAttachFlyout(null);
+  }, [cancelAttachFlyoutClose]);
+
+  const scheduleAttachFlyoutClose = useCallback(() => {
+    cancelAttachFlyoutClose();
+    attachFlyoutTimerRef.current = setTimeout(() => {
+      attachFlyoutTimerRef.current = null;
+      setAttachFlyout(null);
+    }, FLYOUT_CLOSE_DELAY_MS);
+  }, [cancelAttachFlyoutClose]);
+
+  const openAttachFlyout = useCallback((rowElement: Element | null) => {
+    cancelAttachFlyoutClose();
+    const panel = rectOf(attachMenuPanelRef.current);
+    const row = rectOf(rowElement);
+    if (panel && row) setAttachFlyout({ panel, row });
+  }, [cancelAttachFlyoutClose]);
+
+  const cancelControlsFlyoutClose = useCallback(() => {
+    if (controlsFlyoutTimerRef.current !== null) {
+      clearTimeout(controlsFlyoutTimerRef.current);
+      controlsFlyoutTimerRef.current = null;
+    }
+  }, []);
+
+  const closeControlsFlyout = useCallback(() => {
+    cancelControlsFlyoutClose();
+    setControlsFlyout(null);
+  }, [cancelControlsFlyoutClose]);
+
+  const scheduleControlsFlyoutClose = useCallback(() => {
+    cancelControlsFlyoutClose();
+    controlsFlyoutTimerRef.current = setTimeout(() => {
+      controlsFlyoutTimerRef.current = null;
+      setControlsFlyout(null);
+    }, FLYOUT_CLOSE_DELAY_MS);
+  }, [cancelControlsFlyoutClose]);
+
+  const openControlsFlyout = useCallback((rowElement: Element | null) => {
+    cancelControlsFlyoutClose();
+    const panel = rectOf(controlsMenuPanelRef.current);
+    const row = rectOf(rowElement);
+    if (panel && row) setControlsFlyout({ panel, row });
+  }, [cancelControlsFlyoutClose]);
+
+  useEffect(() => {
+    if (!imageMenuOpen) {
+      closeAttachFlyout();
+      setAttachView("root");
+      setAttachDrillMinWidth(null);
+    }
+  }, [imageMenuOpen, closeAttachFlyout]);
+
+  useEffect(() => {
+    if (!controlsMenuOpen) {
+      closeControlsFlyout();
+      setControlsView("root");
+      setControlsDrillMinWidth(null);
+    }
+  }, [controlsMenuOpen, closeControlsFlyout]);
+
+  useEffect(() => () => {
+    cancelAttachFlyoutClose();
+    cancelControlsFlyoutClose();
+  }, [cancelAttachFlyoutClose, cancelControlsFlyoutClose]);
+
   const closeMenuOnEscape = (e: React.KeyboardEvent) => {
     if (e.key !== "Escape") return;
     e.stopPropagation();
     setImageMenuOpen(false);
+    setAttachView("root");
+    closeAttachFlyout();
     setControlsMenuOpen(false);
     setControlsView("root");
+    closeControlsFlyout();
     setSendMenuOpen(false);
     textareaRef.current?.focus();
   };
+
+  const renderSnippetItems = () => (
+    <div className="chat-input-menu-scroll">
+      {snippetGroups.map((group, index) => (
+        <React.Fragment key={group.tag ?? ""}>
+          {index > 0 && <div role="separator" className="menu-surface-divider" />}
+          {snippetGroups.some((item) => item.tag !== null) && <div className="menu-surface-label">{group.tag ?? t("notes.untagged")}</div>}
+          {group.notes.map((note) => (
+            <button key={note.id} type="button" role="menuitem" title={note.text.slice(0, 500)} onClick={() => {
+              setImageMenuOpen(false);
+              const ta = textareaRef.current;
+              if (!ta) return;
+              // At the caret, replacing a selection, as a paste does.
+              replaceTextareaRange(ta, ta.selectionStart, ta.selectionEnd, note.text);
+              valueRef.current = ta.value;
+              setValue(ta.value);
+              setCursorPosition(ta.selectionStart);
+              ta.focus();
+            }}>
+              <span className="chat-input-menu-label">{noteTitle(note.text) || t("notes.untitled")}</span>
+            </button>
+          ))}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+
+  const renderToolPresetItems = () => onToolPresetChange && TOOL_PRESETS.map((lvl) => {
+    const preset = TOOL_PRESET_MAP[lvl];
+    const isActive = (toolPreset ?? CONFIGURED_TOOL_PRESET) === preset;
+    return (
+      <button
+        key={lvl}
+        type="button"
+        role="menuitemradio"
+        aria-checked={isActive}
+        onClick={() => {
+          setControlsMenuOpen(false);
+          if (!isActive) onToolPresetChange(preset);
+        }}
+      >
+        <span>{t(TOOL_PRESET_NAME_KEYS[lvl])}</span>
+        <MenuCheck checked={isActive} />
+      </button>
+    );
+  });
 
   // Return glyph after Claude Desktop's ⏎ (tight corners, open arrowhead), drawn on the
   // settings sliders' 13px box and 4-20 ink span so the column reads as one set.
@@ -2887,55 +3027,123 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                     <path d="M12 5v14M5 12h14" />
                   </svg>
                 </button>
-                {imageMenuOpen && hasAttachMenu && (
-                  <div role="menu" className="chat-input-menu menu-surface" style={{ left: 0 }} onKeyDown={closeMenuOnEscape}>
-                    {attachView === "snippets" ? (
-                      <>
-                        <button type="button" role="menuitem" className="chat-input-menu-back" onClick={() => setAttachView("root")}>
-                          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <path d="M6 2.5 3.5 5 6 7.5" />
-                          </svg>
-                          <span>{t("notes.phrases")}</span>
-                        </button>
-                        <div role="separator" className="menu-surface-divider" />
-                        <div className="chat-input-menu-scroll">
-                          {snippetGroups.map((group, index) => (
-                            <React.Fragment key={group.tag ?? ""}>
-                            {index > 0 && <div role="separator" className="menu-surface-divider" />}
-                            {snippetGroups.some((item) => item.tag !== null) && <div className="menu-surface-label">{group.tag ?? t("notes.untagged")}</div>}
-                            {group.notes.map((note) => (
-                            <button key={note.id} type="button" role="menuitem" title={note.text.slice(0, 500)} onClick={() => {
-                              setImageMenuOpen(false);
-                              const ta = textareaRef.current;
-                              if (!ta) return;
-                              // At the caret, replacing a selection, as a paste does.
-                              replaceTextareaRange(ta, ta.selectionStart, ta.selectionEnd, note.text);
-                              valueRef.current = ta.value;
-                              setValue(ta.value);
-                              setCursorPosition(ta.selectionStart);
-                              ta.focus();
-                            }}>
-                              <span className="chat-input-menu-label">{noteTitle(note.text) || t("notes.untitled")}</span>
+                {imageMenuOpen && hasAttachMenu && (() => {
+                  const viewportWidth = typeof window !== "undefined" ? (window.visualViewport?.width ?? window.innerWidth) : 1200;
+                  const viewportHeight = typeof window !== "undefined" ? (window.visualViewport?.height ?? window.innerHeight) : 800;
+                  const snippetCount = snippetGroups.reduce((sum, group) => sum + group.notes.length, 0);
+                  const attachFlyoutStyle = attachView === "root" && attachFlyout && snippetGroups.length > 0
+                    ? computeFlyoutStyle({
+                      panel: attachFlyout.panel,
+                      row: attachFlyout.row,
+                      viewportWidth,
+                      viewportHeight,
+                      estimatedWidth: 200,
+                      estimatedHeight: Math.min(320, snippetCount * 26 + snippetGroups.length * 20 + 16),
+                      minWidth: 160,
+                      zIndex: 501,
+                    })
+                    : null;
+                  return (
+                    <>
+                      <div
+                        ref={attachMenuPanelRef}
+                        role="menu"
+                        className="chat-input-menu menu-surface"
+                        style={{ left: 0, ...(attachView === "snippets" && attachDrillMinWidth ? { minWidth: attachDrillMinWidth } : undefined) }}
+                        onKeyDown={closeMenuOnEscape}
+                      >
+                        {attachView === "snippets" ? (
+                          <>
+                            <button type="button" role="menuitem" className="chat-input-menu-back" onClick={() => setAttachView("root")}>
+                              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M6 2.5 3.5 5 6 7.5" />
+                              </svg>
+                              <span>{t("notes.phrases")}</span>
                             </button>
-                            ))}
-                            </React.Fragment>
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <button type="button" role="menuitem" onClick={() => { setImageMenuOpen(false); fileInputRef.current?.click(); }}>{t("chat.attachFiles")}</button>
-                        {onOpenImageGeneration && <button type="button" role="menuitem" onClick={() => { setImageMenuOpen(false); onOpenImageGeneration(attachedImagesRef.current.map(imageToDraftImage)); }}>{t("image.title")}</button>}
-                        {snippetGroups.length > 0 && (
-                          <button type="button" role="menuitem" aria-haspopup="menu" onClick={() => setAttachView("snippets")}>
-                            <span>{t("notes.phrases")}</span>
-                            {menuChevron}
-                          </button>
+                            <div role="separator" className="menu-surface-divider" />
+                            {renderSnippetItems()}
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onPointerEnter={(event) => { if (isMousePointer(event)) closeAttachFlyout(); }}
+                              onClick={() => { setImageMenuOpen(false); fileInputRef.current?.click(); }}
+                            >{t("chat.attachFiles")}</button>
+                            {onOpenImageGeneration && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onPointerEnter={(event) => { if (isMousePointer(event)) closeAttachFlyout(); }}
+                                onClick={() => { setImageMenuOpen(false); onOpenImageGeneration(attachedImagesRef.current.map(imageToDraftImage)); }}
+                              >{t("image.title")}</button>
+                            )}
+                            {snippetGroups.length > 0 && (
+                              <button
+                                ref={attachSnippetsTriggerRef}
+                                type="button"
+                                role="menuitem"
+                                aria-haspopup="menu"
+                                aria-expanded={Boolean(attachFlyout)}
+                                data-active={attachFlyout ? true : undefined}
+                                onPointerEnter={(event) => { if (isMousePointer(event)) openAttachFlyout(event.currentTarget); }}
+                                onPointerLeave={(event) => { if (isMousePointer(event)) scheduleAttachFlyoutClose(); }}
+                                onKeyDown={(event) => {
+                                  if (event.key !== "ArrowRight") return;
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  if (hasFinePointer()) {
+                                    openAttachFlyout(event.currentTarget);
+                                    requestAnimationFrame(() => attachFlyoutRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus());
+                                  } else {
+                                    setAttachDrillMinWidth(rectOf(attachMenuPanelRef.current)?.width ?? null);
+                                    setAttachView("snippets");
+                                  }
+                                }}
+                                onClick={(event) => {
+                                  if (isMousePointer(event)) {
+                                    openAttachFlyout(event.currentTarget);
+                                    return;
+                                  }
+                                  closeAttachFlyout();
+                                  setAttachDrillMinWidth(rectOf(attachMenuPanelRef.current)?.width ?? null);
+                                  setAttachView("snippets");
+                                }}
+                              >
+                                <span>{t("notes.phrases")}</span>
+                                {menuChevron}
+                              </button>
+                            )}
+                          </>
                         )}
-                      </>
-                    )}
-                  </div>
-                )}
+                      </div>
+                      {attachFlyoutStyle && (
+                        <div
+                          ref={attachFlyoutRef}
+                          role="menu"
+                          aria-label={t("notes.phrases")}
+                          className="menu-surface"
+                          style={attachFlyoutStyle}
+                          onPointerEnter={cancelAttachFlyoutClose}
+                          onPointerLeave={(event) => { if (isMousePointer(event)) scheduleAttachFlyoutClose(); }}
+                          onKeyDown={(event) => {
+                            if (event.key === "ArrowLeft") {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              closeAttachFlyout();
+                              attachSnippetsTriggerRef.current?.focus();
+                              return;
+                            }
+                            closeMenuOnEscape(event);
+                          }}
+                        >
+                          {renderSnippetItems()}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               {(modelOptions.length > 0 || model || modelError) && onModelChange && (
                 <ModelSelector
@@ -2973,82 +3181,155 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                     </svg>
                     {toolPresetOffDefault && onToolPresetChange && <span className="composer-tools-label">{rawToolPresetLabel}</span>}
                   </button>
-                  {controlsMenuOpen && (
-                    <div role="menu" className="chat-input-menu menu-surface" style={{ right: 0, minWidth: 180 }} onKeyDown={closeMenuOnEscape}>
-                      {controlsView !== "root" ? (
-                        <>
-                          <button type="button" role="menuitem" className="chat-input-menu-back" onClick={() => setControlsView("root")}>
-                            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M6 2.5 3.5 5 6 7.5" />
-                            </svg>
-                            <span>{t(controlsView === "tools" ? "chat.tools" : "chat.compact")}</span>
-                          </button>
-                          <div role="separator" className="menu-surface-divider" />
-                          {controlsView === "tools" && onToolPresetChange && TOOL_PRESETS.map((lvl) => {
-                            const preset = TOOL_PRESET_MAP[lvl];
-                            const isActive = (toolPreset ?? CONFIGURED_TOOL_PRESET) === preset;
-                            return (
-                              <button
-                                key={lvl}
-                                type="button"
-                                role="menuitemradio"
-                                aria-checked={isActive}
-                                onClick={() => {
-                                  setControlsMenuOpen(false);
-                                  if (!isActive) onToolPresetChange(preset);
-                                }}
-                              >
-                                <span>{t(TOOL_PRESET_NAME_KEYS[lvl])}</span>
-                                <MenuCheck checked={isActive} />
+                  {controlsMenuOpen && (() => {
+                    const viewportWidth = typeof window !== "undefined" ? (window.visualViewport?.width ?? window.innerWidth) : 1200;
+                    const viewportHeight = typeof window !== "undefined" ? (window.visualViewport?.height ?? window.innerHeight) : 800;
+                    const controlsFlyoutStyle = controlsView === "root" && controlsFlyout && onToolPresetChange && !isStreaming
+                      ? computeFlyoutStyle({
+                        panel: controlsFlyout.panel,
+                        row: controlsFlyout.row,
+                        viewportWidth,
+                        viewportHeight,
+                        estimatedWidth: 160,
+                        estimatedHeight: TOOL_PRESETS.length * 26 + 8,
+                        minWidth: 150,
+                        zIndex: 501,
+                      })
+                      : null;
+                    return (
+                      <>
+                        <div
+                          ref={controlsMenuPanelRef}
+                          role="menu"
+                          className="chat-input-menu menu-surface"
+                          style={{ right: 0, minWidth: Math.max(180, controlsView !== "root" ? controlsDrillMinWidth ?? 0 : 0) }}
+                          onKeyDown={closeMenuOnEscape}
+                        >
+                          {controlsView !== "root" ? (
+                            <>
+                              <button type="button" role="menuitem" className="chat-input-menu-back" onClick={() => setControlsView("root")}>
+                                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="M6 2.5 3.5 5 6 7.5" />
+                                </svg>
+                                <span>{t(controlsView === "tools" ? "chat.tools" : "chat.compact")}</span>
                               </button>
-                            );
-                          })}
-                          {controlsView === "compact" && onCompact && (
-                            // A second step so a stray click cannot rewrite the context.
-                            <button
-                              type="button"
-                              role="menuitem"
-                              disabled={isStreaming}
-                              onClick={() => {
-                                setControlsMenuOpen(false);
-                                onCompact();
-                              }}
-                            >
-                              <span>{t("chat.compactConfirm")}</span>
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          {onToolPresetChange && (
-                            <button type="button" role="menuitem" aria-haspopup="menu" disabled={isStreaming} onClick={() => setControlsView("tools")}>
-                              <span>{t("chat.tools")}</span>
-                              <span className="chat-input-menu-note">{toolPresetLabel}</span>
-                              {menuChevron}
-                            </button>
-                          )}
-                          {onCompact && (isCompacting ? (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() => {
-                                setControlsMenuOpen(false);
-                                onAbortCompaction?.();
-                              }}
-                            >
-                              <span>{t("chat.stopCompaction")}</span>
-                            </button>
+                              <div role="separator" className="menu-surface-divider" />
+                              {controlsView === "tools" && renderToolPresetItems()}
+                              {controlsView === "compact" && onCompact && (
+                                // A second step so a stray click cannot rewrite the context.
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={isStreaming}
+                                  onClick={() => {
+                                    setControlsMenuOpen(false);
+                                    onCompact();
+                                  }}
+                                >
+                                  <span>{t("chat.compactConfirm")}</span>
+                                </button>
+                              )}
+                            </>
                           ) : (
-                            <button type="button" role="menuitem" aria-haspopup="menu" disabled={isStreaming} onClick={() => setControlsView("compact")}>
-                              <span>{t("chat.compact")}</span>
-                              {contextPercent !== null && <span className="chat-input-menu-note">{Math.round(contextPercent)}%</span>}
-                              {menuChevron}
-                            </button>
-                          ))}
-                        </>
-                      )}
-                    </div>
-                  )}
+                            <>
+                              {onToolPresetChange && (
+                                <button
+                                  ref={controlsToolsTriggerRef}
+                                  type="button"
+                                  role="menuitem"
+                                  aria-haspopup="menu"
+                                  aria-expanded={Boolean(controlsFlyout)}
+                                  data-active={controlsFlyout ? true : undefined}
+                                  disabled={isStreaming}
+                                  onPointerEnter={(event) => { if (!isStreaming && isMousePointer(event)) openControlsFlyout(event.currentTarget); }}
+                                  onPointerLeave={(event) => { if (isMousePointer(event)) scheduleControlsFlyoutClose(); }}
+                                  onKeyDown={(event) => {
+                                    if (event.key !== "ArrowRight" || isStreaming) return;
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    if (hasFinePointer()) {
+                                      openControlsFlyout(event.currentTarget);
+                                      requestAnimationFrame(() => controlsFlyoutRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus());
+                                    } else {
+                                      setControlsDrillMinWidth(rectOf(controlsMenuPanelRef.current)?.width ?? null);
+                                      setControlsView("tools");
+                                    }
+                                  }}
+                                  onClick={(event) => {
+                                    if (isMousePointer(event)) {
+                                      openControlsFlyout(event.currentTarget);
+                                      return;
+                                    }
+                                    closeControlsFlyout();
+                                    setControlsDrillMinWidth(rectOf(controlsMenuPanelRef.current)?.width ?? null);
+                                    setControlsView("tools");
+                                  }}
+                                >
+                                  <span>{t("chat.tools")}</span>
+                                  <span className="chat-input-menu-note">{toolPresetLabel}</span>
+                                  {menuChevron}
+                                </button>
+                              )}
+                              {onCompact && (isCompacting ? (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onPointerEnter={(event) => { if (isMousePointer(event)) closeControlsFlyout(); }}
+                                  onClick={() => {
+                                    setControlsMenuOpen(false);
+                                    onAbortCompaction?.();
+                                  }}
+                                >
+                                  <span>{t("chat.stopCompaction")}</span>
+                                </button>
+                              ) : (
+                                // Compact is a destructive confirm step: always click-to-drill, never hover-open.
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  aria-haspopup="menu"
+                                  disabled={isStreaming}
+                                  onPointerEnter={(event) => { if (isMousePointer(event)) closeControlsFlyout(); }}
+                                  onClick={() => {
+                                    closeControlsFlyout();
+                                    setControlsDrillMinWidth(rectOf(controlsMenuPanelRef.current)?.width ?? null);
+                                    setControlsView("compact");
+                                  }}
+                                >
+                                  <span>{t("chat.compact")}</span>
+                                  {contextPercent !== null && <span className="chat-input-menu-note">{Math.round(contextPercent)}%</span>}
+                                  {menuChevron}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </div>
+                        {controlsFlyoutStyle && (
+                          <div
+                            ref={controlsFlyoutRef}
+                            role="menu"
+                            aria-label={t("chat.tools")}
+                            className="menu-surface"
+                            style={controlsFlyoutStyle}
+                            onPointerEnter={cancelControlsFlyoutClose}
+                            onPointerLeave={(event) => { if (isMousePointer(event)) scheduleControlsFlyoutClose(); }}
+                            onKeyDown={(event) => {
+                              if (event.key === "ArrowLeft") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                closeControlsFlyout();
+                                controlsToolsTriggerRef.current?.focus();
+                                return;
+                              }
+                              closeMenuOnEscape(event);
+                            }}
+                          >
+                            {renderToolPresetItems()}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </div>

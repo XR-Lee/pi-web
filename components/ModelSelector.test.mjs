@@ -9,6 +9,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 const compiled = ts.transpileModule(readFileSync(new URL("./ModelSelector.tsx", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
+const compiledFlyout = ts.transpileModule(readFileSync(new URL("../lib/menu-flyout.ts", import.meta.url), "utf8"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
 
 // Small hook host: run the real component and its event handlers without a DOM dependency.
 function picker(props, { fine = false } = {}) {
@@ -30,14 +33,18 @@ function picker(props, { fine = false } = {}) {
     useEffect() {}, useLayoutEffect() {}, useMemo: (fn) => fn(), useCallback: (fn) => fn,
   };
   const loaded = { exports: {} };
+  const fakeWindow = { innerHeight: 800, innerWidth: 1200, matchMedia: () => ({ matches: fine }) };
+  const flyoutModule = { exports: {} };
+  new Function("module", "exports", "window", compiledFlyout)(flyoutModule, flyoutModule.exports, fakeWindow);
   const rect = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 26, left: 10, right: 210, width: 200 }) });
   new Function("require", "module", "exports", "window", "document", compiled)(
     (name) => name === "react" ? hooks
       : name === "./MenuCheck" ? { MenuCheck: ({ checked }) => checked ? React.createElement("check") : null }
+      : name === "@/lib/menu-flyout" ? flyoutModule.exports
       : name === "@/lib/thinking-levels" ? { THINKING_LEVEL_LABELS: { low: "Low", medium: "Medium", high: "High" } }
       : name === "@/hooks/useI18n" ? { useI18n: () => ({ t: (key) => key }) }
       : jsxRuntime, loaded, loaded.exports,
-    { innerHeight: 800, innerWidth: 1200, matchMedia: () => ({ matches: fine }) },
+    fakeWindow,
     { getElementById: () => rect(300) },
   );
   let tree;

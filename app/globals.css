@@ -6530,7 +6530,7 @@ span.token.table {
 
 .model-selector-trigger {
   flex-shrink: 1;
-  max-width: 280px;
+  max-width: 100%;
 }
 
 /* The level stays whole; the model name gives way first. */
@@ -6865,6 +6865,9 @@ span.token.table {
   gap: 16px;
   align-self: stretch;
   min-width: 0;
+  /* Extend into half the gap and the row's right padding without crowding the model name. */
+  margin: 0 -10px 0 -4px;
+  padding: 0 10px 0 4px;
 }
 
 .model-selector-effort > :last-child {
@@ -7293,10 +7296,6 @@ span.token.table {
     width: 24px;
     min-width: 24px;
     height: 24px;
-  }
-
-  .model-selector-trigger {
-    max-width: 40vw;
   }
 
   /* Phones keep the model name readable: an off-default tool preset collapses to a dot on
