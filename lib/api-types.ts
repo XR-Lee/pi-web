@@ -14,6 +14,15 @@ export interface SubagentProfilesResponse {
   profiles: SubagentProfile[];
 }
 
+/** `/api/agy`: the built-in Antigravity provider (`lib/agy.ts`). */
+export interface AgyStatusResponse {
+  enabled: boolean;
+  /** A pi-agy-acp package in settings provides the provider instead; the switch has no effect meanwhile. */
+  packageInstalled: boolean;
+  /** The `agy` CLI was found. */
+  cliFound: boolean;
+}
+
 export interface SubagentSettingsResponse {
   enabled: boolean;
   maxConcurrent: number;

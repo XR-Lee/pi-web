@@ -1,10 +1,11 @@
 import { stat } from "fs/promises";
 import { join, resolve } from "path";
-import { createAgentSessionServices, getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionServices, getAgentDir, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "@/lib/project-trust";
 import { llamaCppExtension } from "@/lib/builtin-extensions";
+import { agyExtensionPaths } from "@/lib/agy";
 import { getModelsCacheGeneration } from "@/lib/models-cache";
 
 export async function resolveAllowedCwd(requestedCwd: string): Promise<
@@ -35,10 +36,13 @@ export async function resolveOptionalCwd(
 export async function createModelsConfigServices(cwd: string) {
   const agentDir = getAgentDir();
   const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
+  // Shared: package detection reads it too, so pass the real trust status.
+  const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: getProjectTrustStatus(cwd, agentDir).trusted });
   return createAgentSessionServices({
     cwd,
     agentDir,
-    resourceLoaderOptions: { extensionFactories: [llamaCppExtension] },
+    settingsManager,
+    resourceLoaderOptions: { extensionFactories: [llamaCppExtension], additionalExtensionPaths: agyExtensionPaths(settingsManager, agentDir) },
     ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
   });
 }
@@ -67,7 +71,7 @@ export async function getModelsConfigReadServices(cwd: string): Promise<ConfigSe
   const generation = getModelsCacheGeneration();
   const trust = getProjectTrustStatus(cwd, agentDir);
   // Rebuild on file changes instead of refreshing a shared mutable runtime under readers.
-  const files = ["auth.json", "models.json", "models-store.json", "settings.json"]
+  const files = ["auth.json", "models.json", "models-store.json", "settings.json", join("pi-web", "agy.json")]
     .map((file) => join(agentDir, file));
   files.push(join(cwd, ".pi", "settings.json"));
   const versions = await Promise.all(files.map(async (file) => {

@@ -81,6 +81,12 @@ export interface SubagentResourceSnapshot {
   /** Extensions (or MCP) load without `ext:` selectors or deny rules: every tool they register is admitted (#883). */
   allExtensionTools?: true;
   exactSystemPrompt?: string;
+  /**
+   * The extension that provides the child's model (Pi Web's agy, or a pi-agy-acp package without `load_extensions`)
+   * loads with its tools. Kept out of `loadExtensions`/`tools`, which older readers validate strictly.
+   */
+  providerExtensions?: string[];
+  providerExtensionTools?: string[];
 }
 
 export interface SubagentSessionResources {
@@ -91,6 +97,9 @@ export interface SubagentSessionResources {
   mcpServers?: string[];
   allExtensionTools?: true;
   exactSystemPrompt?: string;
+  providerExtensions?: string[];
+  /** Tools of `providerExtensions`; admit them only once those extensions passed `subagentBuiltinExtensionOptions`. */
+  providerExtensionTools?: string[];
 }
 
 export interface SubagentResultMetadata {
@@ -883,6 +892,13 @@ export function readSubagentSessionResources(
   const builtinTools = isRecord(snapshot) && Array.isArray(snapshot.builtinTools)
     ? snapshot.builtinTools.filter((name): name is string => (SUBAGENT_EXTENSION_BUILTIN_TOOLS as readonly string[]).includes(name as string))
     : [];
+  const strings = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0)
+    ? [...new Set(value as string[])]
+    : [];
+  const providerExtensions = isRecord(snapshot) ? strings(snapshot.providerExtensions) : [];
+  const providerExtensionTools = isRecord(snapshot) && providerExtensions.length > 0
+    ? strings(snapshot.providerExtensionTools).filter((name) => !SUBAGENT_CONTROL_TOOLS.has(name))
+    : [];
   if (
     isRecord(snapshot)
     && snapshot.version === 1
@@ -902,6 +918,7 @@ export function readSubagentSessionResources(
       loadSkills,
       loadExtensions,
       ...(mcpServers.length > 0 ? { mcpServers } : {}),
+      ...(providerExtensions.length > 0 ? { providerExtensions, providerExtensionTools } : {}),
       ...((loadExtensions || mcpServers.length > 0) && snapshot.allExtensionTools === true ? { allExtensionTools: true as const } : {}),
       ...(typeof snapshot.exactSystemPrompt === "string"
         ? { exactSystemPrompt: snapshot.exactSystemPrompt }

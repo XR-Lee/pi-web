@@ -13,6 +13,8 @@
 
 export const LLAMA_CPP_PROVIDER_ID = "llama.cpp";
 export const DEFAULT_LLAMA_ROUTER_URL = "http://127.0.0.1:9931";
+/** Pi Web's built-in Antigravity provider (`lib/agy.ts`), switched on from the Models page. */
+export const AGY_PROVIDER_ID = "antigravity";
 
 /** Credential kinds pi stores in `auth.json`. */
 export type ProviderCredentialType = "api_key" | "oauth";

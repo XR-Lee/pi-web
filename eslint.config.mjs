@@ -3,7 +3,8 @@ import typescript from "eslint-config-next/typescript";
 
 const eslintConfig = [
   // Project-installed pi packages (git-ignored) are third-party code.
-  { ignores: [".pi/**"] },
+  // extensions/agy (formerly pi-agy-acp) keeps its own conventions: `npm run typecheck:agy`, `npm run test:agy`.
+  { ignores: [".pi/**", "extensions/agy/**"] },
   ...coreWebVitals,
   ...typescript,
   {

@@ -6,7 +6,8 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { isImeComposing } from "@/lib/ime";
 import { getJson, peekJson, settingsUrls, type JsonReply } from "@/lib/settings-cache";
 import { InvalidProviderEntryError, validateProviderEntries } from "@/lib/model-config-validation";
-import { LLAMA_CPP_PROVIDER_ID, providerDisplayName } from "@/lib/provider-listing";
+import { AGY_PROVIDER_ID, LLAMA_CPP_PROVIDER_ID, providerDisplayName } from "@/lib/provider-listing";
+import type { AgyStatusResponse } from "@/lib/api-types";
 import type { DiscoveredModel } from "@/lib/model-discovery";
 import {
   modelDropIndex,
@@ -133,6 +134,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([]);
   const [apiKeyProviders, setApiKeyProviders] = useState<ApiKeyProvider[]>([]);
   const [ambientProviders, setAmbientProviders] = useState<AmbientProvider[]>([]);
+  const [agy, setAgy] = useState<AgyStatusResponse | null>(null);
+  const [agySaving, setAgySaving] = useState(false);
+  const [agyError, setAgyError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [discoveryFor, setDiscoveryFor] = useState<string | null>(null);
   /** Model picker: first-time setup replaces the list, adding appends to it. */
@@ -225,6 +229,27 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     refreshRuntime();
     refreshScope();
   }, [refreshAuthProviders, refreshRuntime, refreshScope]);
+
+  useEffect(() => {
+    fetch("/api/agy").then((res) => res.ok ? res.json() as Promise<AgyStatusResponse> : null).then(setAgy).catch(() => {});
+  }, []);
+
+  const toggleAgy = useCallback(async (enabled: boolean) => {
+    setAgySaving(true);
+    setAgyError(null);
+    try {
+      const res = await fetch("/api/agy", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
+      const d = await res.json() as AgyStatusResponse & { error?: string };
+      if (!res.ok || d.error) throw new Error(d.error ?? `HTTP ${res.status}`);
+      setAgy(d);
+      refreshAuthAndRuntime();
+      onModelsChanged?.();
+    } catch (error) {
+      setAgyError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setAgySaving(false);
+    }
+  }, [refreshAuthAndRuntime, onModelsChanged]);
 
   // Layout effect: with every source cached, the first painted frame is the finished page.
   useLayoutEffect(() => {
@@ -637,6 +662,8 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     if (id && !providerIds.includes(id)) providerIds.push(id);
   };
   connectedIds.forEach(addId);
+  // Listed while on even without the CLI, so it can be switched off again.
+  if (agy?.enabled && !agy.packageInstalled) addId(AGY_PROVIDER_ID);
   Object.keys(config.providers ?? {}).forEach(addId);
   catalog.forEach((model) => addId(model.provider));
   chatRefs.forEach((model) => addId(model.provider));
@@ -745,7 +772,8 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     const json = row.json;
     // OAuth/API-key providers ship with the SDK; their models.json entry only overrides.
     const builtIn = Boolean(row.oauth || row.apiKey);
-    const showApiKey = row.apiKey && (!row.oauth || row.apiKey.configured || !row.oauth.loggedIn);
+    // agy declares its CLI login as an ambient API key: there is no key to enter.
+    const showApiKey = row.id !== AGY_PROVIDER_ID && row.apiKey && (!row.oauth || row.apiKey.configured || !row.oauth.loggedIn);
     const definitions = json?.models ?? [];
     const canSelectModels = Boolean(json) && !builtIn && !row.ambient;
     const selection = canSelectModels && modelSelection?.provider === row.id ? modelSelection : null;
@@ -814,7 +842,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     const activeAuthLabel = row.oauth?.loggedIn
       ? t("models.kindOAuth")
       : row.apiKey?.configured || row.apiKey?.unresolved
-        ? t("models.kindApiKey")
+        ? row.id === AGY_PROVIDER_ID ? t("models.kindExternal") : t("models.kindApiKey")
         : row.ambient
           ? row.ambient.label ?? t("models.kindExternal")
           : null;
@@ -837,6 +865,25 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
             <SectionHeading title={t("models.sectionConnection")} />
             {row.oauth && <OAuthDetail key={row.oauth.id} provider={row.oauth} onRefresh={refreshAuthAndRuntime} cwd={cwd} />}
             {showApiKey && row.apiKey && <ApiKeyDetail key={`${row.apiKey.id}-key`} provider={row.apiKey} onRefresh={refreshAuthAndRuntime} cwd={cwd} />}
+          </section>
+        )}
+
+        {row.id === AGY_PROVIDER_ID && agy && (
+          <section className="models-section">
+            <SectionHeading
+              title={t("models.sectionConnection")}
+              actions={!agy.packageInstalled ? (
+                <ConfigButton size="small" disabled={agySaving} onClick={() => void toggleAgy(!agy.enabled)}>
+                  {agy.enabled ? t("models.agyDisable") : t("models.agyEnable")}
+                </ConfigButton>
+              ) : undefined}
+            />
+            {agy.packageInstalled
+              ? <Notice>{t("models.agyPackageInstalled")}</Notice>
+              : !agy.cliFound
+                ? <Notice tone="warning">{t("models.agyCliMissing")}</Notice>
+                : agy.enabled && <Notice>{t("models.agyEnabledHint")}</Notice>}
+            {agyError && <Notice tone="danger">{agyError}</Notice>}
           </section>
         )}
 
@@ -1104,7 +1151,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     const authLabel = (row: ProviderRow) => row.oauth?.loggedIn
       ? t("models.kindOAuth")
       : row.apiKey?.configured
-        ? t("models.kindApiKey")
+        ? row.id === AGY_PROVIDER_ID ? t("models.kindExternal") : t("models.kindApiKey")
         : row.ambient
           ? row.ambient.label ?? t("models.kindExternal")
           : row.json ? t("models.kindCustom") : t("models.notConnected");
@@ -1203,10 +1250,14 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
     {pickerOpen && (
       <AddProviderPicker
         oauthProviders={oauthProviders}
-        apiKeyProviders={apiKeyProviders}
+        // agy's ambient "API key" is its CLI login: offered as its own card.
+        apiKeyProviders={apiKeyProviders.filter((p) => p.id !== AGY_PROVIDER_ID)}
         existingIds={new Set([...Object.keys(config.providers ?? {}), ...oauthProviders.map((p) => p.id), ...apiKeyProviders.map((p) => p.id), ...catalog.map((model) => model.provider)])}
         onSelectOAuth={(id) => openProvider(id)}
         onSelectApiKey={(id) => openProvider(id)}
+        agy={agy && !agy.enabled && !agy.packageInstalled ? { cliFound: agy.cliFound } : undefined}
+        // Its page shows a failure and offers Turn on again.
+        onEnableAgy={() => { openProvider(AGY_PROVIDER_ID); void toggleAgy(true); }}
         onAddCustom={addCustomProvider}
         onClose={() => setPickerOpen(false)}
       />

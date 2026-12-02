@@ -47,6 +47,9 @@ import type { SessionEntry } from "./types";
 import { buildSubagentPromptPlan } from "./subagent-prompt";
 import { subagentBuiltinExtensionOptions } from "./subagent-builtin-extensions";
 import { BUILTIN_EXTENSION_PREFIX } from "./builtin-extensions";
+import { providerExtensionPath } from "./provider-extensions";
+import { AGY_EXTENSION_PATH, AGY_EXTENSION_REF, extensionRef } from "./agy";
+import { samePath } from "./paths";
 import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputByteLimit } from "./subagent-input";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { resolveShellTools } from "./powershell-settings";
@@ -1113,6 +1116,10 @@ export function createSubagentController(
       inheritedParentContext,
     });
     const { chatOnly, appendSystemPrompt, delegatedTask } = promptPlan;
+    // A model from an extension (agy) only works with it loaded; read-only profiles then rely on its own guidance.
+    // `subagentBuiltinExtensionOptions` drops it when `load_extensions` already brings it.
+    const modelExtensionPath = chatOnly ? undefined : providerExtensionPath(childModel?.provider ?? "");
+    const modelExtension = modelExtensionPath && extensionRef(modelExtensionPath);
 
     const sessionId = randomUUID();
     const sessionManager = SessionManager.create(
@@ -1197,7 +1204,7 @@ export function createSubagentController(
           });
           if (!chatOnly) initTheme();
           const builtins = await subagentBuiltinExtensionOptions(
-            { tools: profile.tools, loadExtensions: profile.loadExtensions, mcpServers },
+            { tools: profile.tools, loadExtensions: profile.loadExtensions, mcpServers, ...(modelExtension ? { providerExtensions: [modelExtension] } : {}) },
             configCwd,
             agentDir,
             settingsManager,
@@ -1226,7 +1233,7 @@ export function createSubagentController(
                   }
                 : { systemPrompt: " ", systemPromptOverride: () => undefined, appendSystemPrompt }),
             },
-            ...((profile.loadExtensions || profile.loadSkills || builtins.extensionFactories.length > 0)
+            ...((profile.loadExtensions || profile.loadSkills || builtins.extensionFactories.length > 0 || builtins.additionalExtensionPaths.length > 0)
               ? { resourceLoaderReloadOptions: projectTrustReloadOptions(configCwd, agentDir) }
               : {}),
           });
@@ -1238,13 +1245,25 @@ export function createSubagentController(
                 profile.disallowedExtensionTools,
               )
             : [];
+          // Refs that passed validation; their tools still answer to the profile's deny rules.
+          const providerExtensions = builtins.providerExtensions;
+          const providerPaths = providerExtensions.map((ref) => (ref === AGY_EXTENSION_REF ? AGY_EXTENSION_PATH : ref));
+          const providerExtensionTools = providerPaths.length === 0 ? [] : selectSubagentExtensionTools(
+            services.resourceLoader.getExtensions().extensions.filter((extension) => providerPaths.some((path) => samePath(path, extension.path))),
+            ["ext:*"],
+            profile.disallowedExtensionTools,
+          );
           const activeTools = resolveShellTools(
-            withSubagentExtensionTools(profile.tools, extensionToolNames),
+            withSubagentExtensionTools(profile.tools, [...extensionToolNames, ...providerExtensionTools]),
             settingsManager.getDefaultTools(),
           );
           const runtimeMetadata: SubagentMetadata = {
             ...currentMetadata,
-            resourceSnapshot: { ...currentMetadata.resourceSnapshot, ...snapshotTools(activeTools) },
+            resourceSnapshot: {
+              ...currentMetadata.resourceSnapshot,
+              ...snapshotTools(activeTools.filter((tool) => !providerExtensionTools.includes(tool))),
+              ...(providerExtensions.length > 0 ? { providerExtensions, providerExtensionTools } : {}),
+            },
           };
           context.manager.appendCustomEntry(SUBAGENT_META_TYPE, runtimeMetadata);
           currentMetadata = runtimeMetadata;

@@ -1,6 +1,6 @@
 import { stat } from "fs/promises";
 import { resolve } from "path";
-import { createAgentSessionServices, getAgentDir, type SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   loadModelsWithCache,
@@ -13,8 +13,7 @@ import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-acces
 import { collectProviderListingInputs, providerDisplayNames } from "@/lib/provider-listing-runtime";
 import { isRecord } from "@/lib/model-config-validation";
 import { readModelsConfig } from "@/lib/models-config-store";
-import { llamaCppExtension } from "@/lib/builtin-extensions";
-import { projectTrustReloadOptions } from "@/lib/project-trust";
+import { createModelsConfigServices } from "@/lib/model-config-services";
 
 export const dynamic = "force-dynamic";
 
@@ -28,17 +27,8 @@ async function loadModels(cwd: string): Promise<ModelsData> {
   const thinkingLevels: Record<string, string[]> = {};
   const thinkingLevelMaps: Record<string, Record<string, string | null>> = {};
 
-  const agentDir = getAgentDir();
-  // Gate untrusted project extensions: enumerating models still imports and
-  // runs a repository's .pi/extensions factories, so honor project trust here
-  // too (see lib/project-trust.ts, #236).
-  const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
-  const services = await createAgentSessionServices({
-    cwd,
-    agentDir,
-    resourceLoaderOptions: { extensionFactories: [llamaCppExtension] },
-    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
-  });
+  // Same services as the Models settings page: project trust gates a repository's extensions (#236).
+  const services = await createModelsConfigServices(cwd);
   const definitions = readModelsConfig().providers;
   const providerNames = providerDisplayNames(await collectProviderListingInputs(services.modelRuntime), definitions);
   const definitionOrder = new Map<string, number>();

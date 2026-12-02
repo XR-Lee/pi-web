@@ -71,6 +71,8 @@ import { freezeProjectContext } from "./frozen-project-context";
 import { createBuiltinExtensions } from "./builtin-extensions";
 import { contextFilesSystemPrompt, createExactSystemPromptExtension } from "./chat-only";
 import { createImageGenerationExtension, reservePiWebImageTool } from "./image-generation-extension";
+import { recordProviderExtensions } from "./provider-extensions";
+import { agyExtensionPaths } from "./agy";
 import { createRoutineToolExtension } from "./routine-tool-extension";
 import { foldRoutineMarks, routineMarksInfo, type RoutineMarks } from "./routine-run-entry";
 import { IMAGE_ABORT_COMMAND, IMAGE_DIRECT_COMMAND, IMAGE_RESULT_TYPE, MAX_REFERENCE_IMAGES } from "./image-generation";
@@ -3008,7 +3010,8 @@ export async function startRpcSession(
   }
   const subagentLoadsResources = Boolean(
     subagentResources?.loadExtensions || subagentResources?.loadSkills
-    || (subagentResources && subagentUsesBuiltinExtensions(subagentResources)),
+    || (subagentResources && subagentUsesBuiltinExtensions(subagentResources))
+    || subagentResources?.providerExtensions?.length,
   );
   const chatOnly = selectedToolNames?.length === 0 && !subagentLoadsResources;
   const finishStartingSession = trackStartingSession(sessionCwd);
@@ -3076,7 +3079,7 @@ export async function startRpcSession(
       resourceLoaderOptions: subagentResources
         ? {
             noExtensions: !subagentResources.loadExtensions,
-            extensionsOverride: reservePiWebImageTool,
+            extensionsOverride: (base) => reservePiWebImageTool(recordProviderExtensions(base)),
             noSkills: !subagentResources.loadSkills,
             noPromptTemplates: true,
             noThemes: true,
@@ -3111,6 +3114,7 @@ export async function startRpcSession(
               appendSystemPrompt: [],
             }
         : {
+            additionalExtensionPaths: agyExtensionPaths(settingsManager, agentDir),
             extensionFactories: [
               // sub-agents get them per profile, without llama.cpp (`subagentBuiltinExtensionOptions`).
               ...(await createBuiltinExtensions()),
@@ -3130,7 +3134,7 @@ export async function startRpcSession(
                 () => isSubagentsEnabledForProject(projectRoot),
               ),
             ],
-            extensionsOverride: (base) => preferUserShellExtensions(reservePiWebImageTool(preferPiWebSubagentExtension(base))),
+            extensionsOverride: (base) => recordProviderExtensions(preferUserShellExtensions(reservePiWebImageTool(preferPiWebSubagentExtension(base)))),
           },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
@@ -3171,7 +3175,9 @@ export async function startRpcSession(
       ...(scope.scopedModels.length > 0 ? { scopedModels: [...scope.scopedModels] } : {}),
       ...(toolsOption !== undefined ? { tools: toolsOption } : {}),
       ...(subagentResources ? {
-        ...subagentToolOptions(subagentResources),
+        ...subagentToolOptions(subagentBuiltins!.providerExtensions.length > 0
+          ? { ...subagentResources, tools: [...subagentResources.tools, ...(subagentResources.providerExtensionTools ?? [])] }
+          : subagentResources),
         customTools: createSubagentShellTools(sessionCwd, settingsManager, services.resourceLoader.getExtensions().extensions),
       } : {}),
     });

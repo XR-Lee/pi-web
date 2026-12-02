@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { LLAMA_CPP_PROVIDER_ID } from "@/lib/provider-listing";
+import { AGY_PROVIDER_ID, LLAMA_CPP_PROVIDER_ID } from "@/lib/provider-listing";
 import { modelPickerRef, type RuntimeCatalogModel } from "@/lib/model-picker";
 import { ConfigButton } from "../SettingsUi";
 import { ProviderIcon } from "../ProviderIcon";
@@ -18,14 +18,17 @@ function useAutofocus<T extends HTMLElement>() {
 }
 
 export function AddProviderPicker({
-  oauthProviders, apiKeyProviders, existingIds,
-  onSelectOAuth, onSelectApiKey, onAddCustom, onClose,
+  oauthProviders, apiKeyProviders, existingIds, agy,
+  onSelectOAuth, onSelectApiKey, onEnableAgy, onAddCustom, onClose,
 }: {
   oauthProviders: OAuthProvider[];
   apiKeyProviders: ApiKeyProvider[];
   existingIds: ReadonlySet<string>;
+  /** Present while the built-in Antigravity provider can be switched on. */
+  agy?: { cliFound: boolean };
   onSelectOAuth: (id: string) => void;
   onSelectApiKey: (id: string) => void;
+  onEnableAgy: () => void;
   onAddCustom: (id: string) => void;
   onClose: () => void;
 }) {
@@ -39,7 +42,8 @@ export function AddProviderPicker({
   const availableOAuth = oauthProviders.filter((p) => !p.loggedIn && (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
   const availableApiKey = apiKeyProviders.filter((p) => !p.configured && !p.unresolved && (!q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
   const showCustom = !q || "custom".includes(q) || "openai-compatible".includes(q) || "anthropic-compatible".includes(q);
-  const totalCount = availableOAuth.length + availableApiKey.length + (showCustom ? 1 : 0);
+  const showAgy = Boolean(agy) && (!q || ["antigravity", "agy", "gemini"].some((word) => word.includes(q)));
+  const totalCount = availableOAuth.length + availableApiKey.length + (showCustom ? 1 : 0) + (showAgy ? 1 : 0);
   const trimmedId = customId.trim();
   const customIdError = !customId ? null
     : !PROVIDER_ID_PATTERN.test(trimmedId) ? "models.providerIdFormat"
@@ -120,6 +124,9 @@ export function AddProviderPicker({
               </div>
             </form>
           )}
+
+          {showAgy && <div className="models-card-group">{t("models.agyGroup")}</div>}
+          {showAgy && card(AGY_PROVIDER_ID, "Antigravity", agy?.cliFound ? t("models.agyCardSubtitle") : t("models.agyCardNoCli"), <ProviderIcon id={AGY_PROVIDER_ID} size={28} />, () => { onEnableAgy(); onClose(); })}
 
           {availableOAuth.length > 0 && <div className="models-card-group">{t("i18n.subscriptions")}</div>}
           {availableOAuth.map((p) => card(p.id, p.name, t("models.kindOAuth"), <ProviderIcon id={p.id} size={28} />, () => { onSelectOAuth(p.id); onClose(); }))}
