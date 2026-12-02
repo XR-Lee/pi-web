@@ -8,7 +8,7 @@ after(async () => { await runtime()?.shutdown(); });
 
 const promptSid = () => env.prompts().at(-1).params.sessionId;
 
-test("tree: edit an earlier message → new ACP session; back to the old leaf → original session", async () => {
+for (const release of ["session_shutdown", "/agy new"]) test(`tree: return to original branch, then release both with ${release}`, async () => {
   const { session } = await createSession(env);
   await session.prompt("first");
   const original = promptSid();
@@ -25,6 +25,14 @@ test("tree: edit an earlier message → new ACP session; back to the old leaf �
   await session.prompt("third");
   assert.equal(promptSid(), original);
   assert.deepEqual(env.prompts().at(-1).params.prompt, [{ type: "text", text: "third" }]);
+  const branches = [original, branched].map((id) => runtime().sessions.get(id).proc);
+  const other = await createSession(env);
+  await other.session.prompt("unrelated");
+  const survivor = runtime().sessions.get(promptSid()).proc;
+  if (release === "/agy new") await session.prompt(release);
+  else await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.ok(branches.every((p) => !p.alive));
+  assert.ok(survivor.alive);
 });
 
 test("switching agy model / thinking level re-applies config on the same session", async () => {

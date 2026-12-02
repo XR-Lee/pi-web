@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createProvider } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type Binding, type BindingFile, inputHash } from "./bindings.ts";
+import { type BindingFile, inputHash } from "./bindings.ts";
 import { PROVIDER_ID, toPiModels } from "./catalog.ts";
 import { MIRROR_TOOLS, mirrorResult } from "./mirror.ts";
 import { compactAgy, createStreamSimple, type Instance } from "./provider.ts";
@@ -28,10 +28,12 @@ export default function piAgyAcp(pi: ExtensionAPI) {
   let ctx: any;
   let session: AcpSession | undefined;
   let file: BindingFile | undefined;
-  let binding: Binding | undefined;
+  let generation = new AbortController();
+  let unregister: (() => void) | undefined;
 
   const inst: Instance = {
     runtime: rt,
+    get generation() { return generation.signal; },
     ctx: () => ctx,
     sessionId: () => ctx?.sessionManager?.getSessionId?.(),
     onTitle: (title) => {
@@ -39,10 +41,10 @@ export default function piAgyAcp(pi: ExtensionAPI) {
     },
     onWake: () => wake(),
     readOnly: () => !pi.getActiveTools().some((name) => WRITE_TOOLS.includes(name)),
-    attach: (s, f, b) => {
+    attach: (s, f) => {
       // another branch's ACP session no longer reports into this pi session
       if (session && session !== s && session.owner === inst) session.owner = undefined;
-      session = s; file = f; binding = b;
+      session = s; file = f;
     },
     session: () => session,
   };
@@ -165,7 +167,17 @@ export default function piAgyAcp(pi: ExtensionAPI) {
 
   // live sessions follow catalog changes; services-only loads (pi-web's model list) never subscribe
   const onCatalog = () => registerProvider();
-  pi.on("session_start", () => { rt.listeners.add(onCatalog); rt.instances.add(inst); });
+  pi.on("session_start", (_event, c) => {
+    if (generation.signal.aborted) generation = new AbortController();
+    rt.listeners.add(onCatalog);
+    rt.instances.add(inst);
+    unregister?.();
+    const registry = (globalThis as any)[Symbol.for("@calmabacus/pi-web/session-liveness/v1")];
+    if (registry?.version === 1 && typeof registry.register === "function") unregister = registry.register({
+      name: "antigravity", sessionId: c.sessionManager.getSessionId(), sessionFile: c.sessionManager.getSessionFile(),
+      isActive: () => rt.isOwnerActive(inst),
+    });
+  });
 
   pi.registerCommand("agy", {
     description: "Antigravity: status | models refresh | login | new | compact | debug on|off | restart",
@@ -189,12 +201,13 @@ export default function piAgyAcp(pi: ExtensionAPI) {
           case "login": return await login(rt, c);
           case "new": {
             const f = ensureFile();
-            const old = session;
+            generation.abort();
+            generation = new AbortController();
+            const release = rt.releaseOwner(inst, f.bindings.map((b) => b.acpSessionId));
             f.bindings = [];
             rt.store.save(f);
-            binding = undefined;
             session = undefined;
-            if (old) await rt.closeSession(old.id);
+            await release;
             return notify("Detached from the agy session; the next message starts a new one with the conversation transcript.");
           }
           case "compact": {
@@ -210,7 +223,8 @@ export default function piAgyAcp(pi: ExtensionAPI) {
             return notify(`ACP capture on: ${rt.debug.enable()}`);
           }
           case "restart": {
-            await rt.shutdown();
+            if (session) await rt.closeSession(session.id, session);
+            else await rt.releaseOwner(inst);
             return notify("agy process stopped; it restarts and resumes the session on the next message.");
           }
           default: return notify(`Unknown subcommand: ${sub}`, "warning");
@@ -230,15 +244,16 @@ export default function piAgyAcp(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     rt.listeners.delete(onCatalog);
     rt.instances.delete(inst);
-    if (session?.owner === inst) session.owner = undefined;
-    rt.armIdle();
+    generation.abort();
+    unregister?.();
+    return rt.releaseOwner(inst);
   });
 }
 
 function status(rt: Runtime, session: AcpSession | undefined): string {
   const lines = [
-    `agy: ${rt.agyPath() ?? "not found"}${rt.agyVersion ? ` v${rt.agyVersion}` : ""}`,
-    `Process: ${rt.proc?.alive ? `running, pid ${rt.proc.pid}` : "not started"}${rt.lastExit ? ` (last exit ${rt.lastExit})` : ""}`,
+    `agy: ${rt.agyPath() ?? "not found"}${session?.agyVersion ? ` v${session.agyVersion}` : ""}`,
+    `Process: ${session?.proc.alive ? `running, pid ${session.proc.pid}` : "not running"}; ${rt.procs.size} live total`,
     `Subscription: ${rt.catalog.tier ?? "unknown"}`,
     `Session: ${session ? session.id : "none"}${session ? `, model=${session.current("model")} thought=${session.current("thought_level") ?? "-"}` : ""}`,
     `ACP capture: ${rt.debug.enabled ? rt.debug.file : "off"}`,

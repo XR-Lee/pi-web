@@ -1,4 +1,4 @@
-// Shared runtime: one lazily started `agy acp` per pi process, multiplexing ACP sessions.
+// Shared registry; each ACP session owns its process group.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,11 +6,11 @@ import { AcpError, AcpExitError, AcpProcess } from "./acp.ts";
 import { BindingStore } from "./bindings.ts";
 import { type Catalog, loadCatalog, mapThinkingLevel, saveCatalog } from "./catalog.ts";
 import { DebugLog } from "./debug.ts";
-import { isTerminal, mergeToolUpdate, type ToolState } from "./mirror.ts";
+import { isFinished, isTerminal, mergeToolUpdate, type ToolState } from "./mirror.ts";
 import { SubagentHost } from "./subagents.ts";
 import { holdsTurn, runsForever, TIMING, type Timing, Turn } from "./turn.ts";
 
-export const VERSION = "0.5.1";
+export const VERSION = "0.6.1";
 
 /** ~/.pi/agent/pi-agy-acp/config.json */
 export interface RuntimeConfig {
@@ -18,11 +18,6 @@ export interface RuntimeConfig {
   /** Extra `agy acp` flags, e.g. --disable-telemetry. */
   extraArgs: string[];
 }
-
-/** Resume after a restart is lossless but pays agy's ~2.5 s warmup; one idle process is ~230 MB. */
-const IDLE_SHUTDOWN_MS = 30 * 60_000;
-/** agy's own /compact is one model call; far longer than that and it is not coming back. */
-const COMMAND_TIMEOUT_MS = 5 * 60_000;
 
 /** Sum of two ACP prompt usages (field by field); either may be missing. */
 export function addUsage(a: any, b: any): any {
@@ -54,6 +49,8 @@ export function isAuthError(err: unknown): boolean {
 
 /** What the runtime needs from the pi side of a session (one extension instance). */
 export interface SessionOwner {
+  /** Invalidated by /agy new or shutdown, even while a cold open is awaiting ACP. */
+  readonly generation?: AbortSignal;
   ctx(): any | undefined;
   /** pi session id this instance serves, when a session is bound. */
   sessionId(): string | undefined;
@@ -81,7 +78,33 @@ export class AcpSession {
   command: object | undefined;
   ephemeral = false;
 
-  constructor(id: string, cwd: string, setup: any) {
+  readonly proc: AcpProcess;
+  readonly init: any;
+  idleTimer?: NodeJS.Timeout;
+  lastActivity = performance.now();
+  /** Unlike the UI owner, survives navigation to another branch. */
+  cleanupOwner?: SessionOwner;
+
+  get busy(): boolean {
+    return !!((this.turn && !this.turn.ended && !this.broken) || this.command || this.proc.busy);
+  }
+
+  pinRemaining(maxIdlePin: number): number | undefined {
+    return this.toolsRunning || (this.activeTurn?.pendingPermissions ?? 0) > 0
+      ? Math.max(0, this.lastActivity + maxIdlePin - performance.now()) : undefined;
+  }
+
+  get agyVersion(): string | undefined {
+    return this.init?.agentInfo?.version;
+  }
+
+  get supportsImages(): boolean {
+    return this.init?.agentCapabilities?.promptCapabilities?.image === true;
+  }
+
+  constructor(id: string, cwd: string, setup: any, proc: AcpProcess, init: any) {
+    this.proc = proc;
+    this.init = init;
     this.id = id;
     this.cwd = cwd;
     this.setConfigOptions(setup?.configOptions);
@@ -115,6 +138,12 @@ export class AcpSession {
   }
 
   get toolsRunning(): boolean {
+    for (const t of this.tools.values()) if (!isFinished(t)) return true;
+    return false;
+  }
+
+  /** Background tools pin the process, but do not hold a reply open. */
+  get foregroundToolsRunning(): boolean {
     for (const t of this.tools.values()) if (!isTerminal(t)) return true;
     return false;
   }
@@ -154,7 +183,7 @@ export class AcpSession {
    *  agy still reports on them, and their ids must keep mapping to the card already shown. */
   pruneTools(): void {
     for (const [id, s] of this.tools) {
-      if ((s.status === "completed" || s.status === "failed" || s.aborted) && this.emitted.has(id)) {
+      if (isFinished(s) && this.emitted.has(id)) {
         this.tools.delete(id);
         this.emitted.delete(id);
         this.toolWaiters.delete(id);
@@ -163,9 +192,9 @@ export class AcpSession {
   }
 
   /** Mark every non-terminal tool and wake waiters. */
-  settleTools(mark: (s: ToolState) => void): void {
+  settleTools(mark: (s: ToolState) => void, finished = isTerminal): void {
     for (const s of this.tools.values()) {
-      if (!isTerminal(s)) {
+      if (!finished(s)) {
         mark(s);
         this.notifyTool(s.id);
       }
@@ -182,9 +211,12 @@ export class Runtime {
   readonly store: BindingStore;
   catalog: Catalog;
   readonly catalogFile: string;
-  proc: AcpProcess | undefined;
-  init: any;
-  private starting: Promise<AcpProcess> | undefined;
+  readonly procs = new Set<AcpProcess>();
+  private resuming = new Map<string, Promise<AcpSession | undefined>>();
+  private closing = new Map<string, Promise<void>>();
+  private stopping?: Promise<void>;
+  private opening = new Map<AcpProcess, SessionOwner>();
+  private probeDirs = new Set<string>();
   readonly sessions = new Map<string, AcpSession>();
   /** Catalog-change callbacks of live sessions. */
   readonly listeners = new Set<() => void>();
@@ -193,9 +225,7 @@ export class Runtime {
   readonly timing: Timing = { ...TIMING };
   /** pi-web sub-agents offered to agy (MCP tool + wait command). */
   readonly agents: SubagentHost;
-  private idleTimer: NodeJS.Timeout | undefined;
   private catalogRefresh: Promise<Catalog> | undefined;
-  lastExit: string | undefined;
   private seenVersion: string | undefined;
   /** agy updated itself since the last run; shown once in the next chat. */
   versionNotice: string | undefined;
@@ -211,19 +241,25 @@ export class Runtime {
     this.catalog = loadCatalog(this.catalogFile);
     this.seenVersion = this.catalog.agyVersion;
     this.agents = new SubagentHost(home, this.sessions, (kind, data) => this.debug.write(kind, data));
-    process.once("exit", () => this.proc?.killSync());
+    process.once("exit", () => {
+      for (const proc of this.procs) proc.killSync();
+      for (const dir of this.probeDirs) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    });
   }
 
   private cachedAgyPath?: { key: string; path: string };
 
   agyPath(): string | undefined {
-    const key = `${this.config.agyPath ?? ""}\0${process.env.PI_AGY_BIN ?? ""}\0${process.env.PATH ?? ""}`;
+    const key = `${process.cwd()}\0${this.config.agyPath ?? ""}\0${process.env.PI_AGY_BIN ?? ""}\0${process.env.PATH ?? ""}`;
     if (this.cachedAgyPath?.key === key) return this.cachedAgyPath.path;
     const candidates = [this.config.agyPath, process.env.PI_AGY_BIN];
     for (const dir of (process.env.PATH ?? "").split(path.delimiter)) if (dir) candidates.push(path.join(dir, "agy"));
     candidates.push(path.join(os.homedir(), ".local/bin/agy"));
-    for (const c of candidates) {
-      if (!c) continue;
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string" || !candidate) continue;
+      const c = path.resolve(candidate);
       try {
         fs.accessSync(c, fs.constants.X_OK);
         if (!fs.statSync(c).isFile()) continue;
@@ -248,58 +284,36 @@ export class Runtime {
     return env;
   }
 
-  async ensure(): Promise<AcpProcess> {
-    this.armIdle(); // every use pushes idle shutdown back
-    if (this.proc?.alive && this.init) return this.proc;
-    if (this.starting) return this.starting;
-    this.starting = (async () => {
-      const command = this.agyPath();
-      if (!command) throw new AgyMissingError();
-      const proc = new AcpProcess({
-        command,
-        args: ["acp", "--dangerously-skip-permissions", ...this.config.extraArgs],
-        env: this.childEnv(),
-        cwd: os.homedir(),
-        debug: this.debug,
-        onNotification: (method, params) => this.onNotification(method, params),
-        onRequest: (method, params) => this.onRequest(method, params),
-        onExit: (info) => this.onExit(proc, info),
-      });
-      this.proc = proc;
-      this.init = await proc.request("initialize", {
+  private spawn(cwd: string): AcpProcess {
+    if (this.stopping) throw new AcpExitError("agy is shutting down");
+    const command = this.agyPath();
+    if (!command) throw new AgyMissingError();
+    const proc: AcpProcess = new AcpProcess({
+      command, cwd,
+      args: ["acp", "--dangerously-skip-permissions", ...this.config.extraArgs],
+      env: this.childEnv(), debug: this.debug,
+      onNotification: (method, params) => this.onNotification(proc, method, params),
+      onRequest: (method, params) => this.onRequest(proc, method, params),
+      onExit: (info) => this.onExit(proc, info),
+    });
+    this.procs.add(proc);
+    return proc;
+  }
+
+  private async initialize(proc: AcpProcess) {
+    try {
+      return await proc.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "pi-agy-acp", version: VERSION },
       }, 30_000);
-      return proc;
-    })();
-    try {
-      return await this.starting;
     } catch (err) {
-      // a process whose handshake failed would otherwise stay alive, unreachable
       this.cachedAgyPath = undefined;
-      const failed = this.proc;
-      this.proc = undefined;
-      this.init = undefined;
-      void failed?.kill();
       throw err;
-    } finally {
-      this.starting = undefined;
     }
   }
 
-  get agyVersion(): string | undefined {
-    return this.init?.agentInfo?.version;
-  }
-
-  get supportsImages(): boolean {
-    return this.init?.agentCapabilities?.promptCapabilities?.image === true;
-  }
-
-  // -- sessions --------------------------------------------------------------
-
-  private async *sessionPages() {
-    const proc = await this.ensure();
+  private async *sessionPages(proc: AcpProcess) {
     let cursor: string | undefined;
     for (let page = 0; page < 50; page++) {
       const res = await proc.request("session/list", cursor ? { cursor } : {}, 30_000);
@@ -309,68 +323,130 @@ export class Runtime {
     }
   }
 
-  async hasSessionId(id: string): Promise<boolean> {
-    for await (const page of this.sessionPages()) if (page.some((s: { sessionId: string }) => s.sessionId === id)) return true;
+  private async hasSessionId(proc: AcpProcess, id: string): Promise<boolean> {
+    for await (const page of this.sessionPages(proc)) if (page.some((s: { sessionId: string }) => s.sessionId === id)) return true;
     return false;
   }
 
   async listSessionIds(): Promise<Set<string>> {
-    const ids = new Set<string>();
-    for await (const page of this.sessionPages()) for (const s of page) ids.add(s.sessionId);
-    return ids;
+    return this.disposable(async (proc) => {
+      const ids = new Set<string>();
+      for await (const page of this.sessionPages(proc)) for (const s of page) ids.add(s.sessionId);
+      return ids;
+    });
   }
 
-  /** `owner`: the chat this session serves (it may get the sub-agent tool); none for throwaway sessions. */
-  async newSession(cwd: string, owner?: SessionOwner): Promise<AcpSession> {
-    const proc = await this.ensure();
+  private async disposable<T>(run: (proc: AcpProcess, dir: string, init: any) => Promise<T>): Promise<T> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-probe-"));
+    this.probeDirs.add(dir);
     try {
-      const res = await proc.request("session/new", { cwd, mcpServers: this.agents.mcpServers(owner?.sessionId()) }, 60_000);
-      const s = new AcpSession(res.sessionId, cwd, res);
+      const proc = this.spawn(dir);
+      try { return await run(proc, dir, await this.initialize(proc)); }
+      finally { await proc.kill(); }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      this.probeDirs.delete(dir);
+    }
+  }
+
+  async newSession(cwd: string, owner?: SessionOwner): Promise<AcpSession> {
+    return (await this.openSession(cwd, owner))!;
+  }
+
+  async resumeSession(id: string, cwd: string, owner?: SessionOwner): Promise<AcpSession | undefined> {
+    const generation = owner?.generation;
+    generation?.throwIfAborted();
+    const pending = this.resuming.get(id);
+    if (pending) {
+      if (!await pending) return undefined;
+      generation?.throwIfAborted();
+      return this.resumeSession(id, cwd, owner);
+    }
+    const live = this.sessions.get(id);
+    if (live && !live.broken && live.proc.alive && live.cwd === cwd) {
+      if (owner) live.cleanupOwner = owner;
+      this.armIdle(live);
+      return live;
+    }
+    const resume = (async () => {
+      if (live || this.closing.has(id)) await this.closeSession(id);
+      generation?.throwIfAborted();
+      return this.openSession(cwd, owner, id);
+    })();
+    this.resuming.set(id, resume);
+    try { return await resume; } finally { this.resuming.delete(id); }
+  }
+
+  private async openSession(cwd: string, owner?: SessionOwner, id?: string): Promise<AcpSession | undefined> {
+    const generation = owner?.generation;
+    generation?.throwIfAborted();
+    const proc = this.spawn(cwd);
+    if (owner) this.opening.set(proc, owner);
+    try {
+      const init = await this.initialize(proc);
+      if (id && !await this.hasSessionId(proc, id)) {
+        await proc.kill(); // agy would silently resume an empty session
+        return undefined;
+      }
+      let res;
+      try {
+        res = await proc.request(id ? "session/resume" : "session/new", {
+          sessionId: id, cwd, mcpServers: this.agents.mcpServers(owner?.sessionId()),
+        }, 60_000);
+      } catch (err) {
+        // Only a definitive rejection of this session warrants replay. Keep the binding on transport failures.
+        if (!id || !(err instanceof AcpError) || isAuthError(err) || err.code === -32001) throw err;
+        await proc.kill();
+        return undefined;
+      }
+      generation?.throwIfAborted();
+      if (this.stopping || !proc.alive) throw new AcpExitError("agy stopped during session setup");
+      const s = new AcpSession(id ?? res.sessionId, cwd, res, proc, init);
+      s.cleanupOwner = s.owner = owner;
       this.sessions.set(s.id, s);
-      this.afterSetup(res);
+      this.afterSetup(res, s);
+      this.armIdle(s);
       return s;
     } catch (err) {
+      await proc.kill();
       if (isAuthError(err)) throw new AuthRequiredError();
       throw err;
-    }
+    } finally { this.opening.delete(proc); }
   }
 
-  /**
-   * Reattach a persisted ACP session. Uses session/list first because agy "loads" unknown ids
-   * as empty sessions instead of failing. Returns undefined when the session is gone.
-   */
-  async resumeSession(id: string, cwd: string, owner?: SessionOwner): Promise<AcpSession | undefined> {
-    const live = this.sessions.get(id);
-    if (live && !live.broken) return live;
-    const proc = await this.ensure();
-    try {
-      if (live?.broken) {
-        this.sessions.delete(id);
-        await proc.request("session/close", { sessionId: id }, 10_000).catch(() => {});
-      }
-      if (!await this.hasSessionId(id)) return undefined;
-      const res = await proc.request("session/resume", { sessionId: id, cwd, mcpServers: this.agents.mcpServers(owner?.sessionId()) }, 60_000);
-      const s = new AcpSession(id, cwd, res);
-      this.sessions.set(id, s);
-      this.afterSetup(res);
-      return s;
-    } catch (err) {
-      if (isAuthError(err)) throw new AuthRequiredError();
-      if (err instanceof AcpExitError) throw err;
-      this.debug.write("resume-failed", String(err));
-      return undefined;
+  isOwnerActive(owner: SessionOwner): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.cleanupOwner === owner && s.proc.alive && (s.busy || (s.pinRemaining(this.timing.maxIdlePin) ?? 0) > 0)) return true;
     }
+    return false;
   }
 
-  async closeSession(id: string): Promise<void> {
+  async releaseOwner(owner: SessionOwner, bindings: string[] = []): Promise<void> {
+    const releases: Promise<void>[] = [];
+    for (const [proc, who] of this.opening) if (who === owner) releases.push(proc.kill());
+    for (const s of this.sessions.values()) {
+      if (s.cleanupOwner === owner || bindings.includes(s.id)) releases.push(this.closeSession(s.id, s));
+    }
+    await Promise.all(releases);
+  }
+
+  async closeSession(id: string, expected?: AcpSession): Promise<void> {
     const s = this.sessions.get(id);
+    if (!s) return this.closing.get(id);
+    if (expected && expected !== s) return;
     this.sessions.delete(id);
-    if (s) {
-      this.cancel(s);
-      this.endTurnNow(s, new Error("agy session closed"));
-      s.settleTools((t) => { t.aborted = "agy session closed"; });
-    }
-    if (this.proc?.alive) await this.proc.request("session/close", { sessionId: id }, 10_000).catch(() => {});
+    s.owner = undefined;
+    clearTimeout(s.idleTimer);
+    const close = (async () => {
+      try {
+        this.cancel(s);
+        this.endTurnNow(s, new Error("agy session closed"));
+        s.settleTools((t) => { t.aborted = "agy session closed"; }, isFinished);
+        if (s.proc.alive) await s.proc.request("session/close", { sessionId: id }, 2000).catch(() => {});
+      } finally { await s.proc.kill(); }
+    })();
+    this.closing.set(id, close);
+    try { await close; } finally { this.closing.delete(id); }
   }
 
   /** Bring model / thought_level to the wanted values (agy resets them on resume). */
@@ -382,9 +458,8 @@ export class Runtime {
   }
 
   private async setOption(s: AcpSession, configId: string, value: string): Promise<void> {
-    const proc = await this.ensure();
     try {
-      const res = await proc.request("session/set_config_option", { sessionId: s.id, configId: s.option(configId)?.id ?? configId, value }, 30_000);
+      const res = await s.proc.request("session/set_config_option", { sessionId: s.id, configId: s.option(configId)?.id ?? configId, value }, 30_000);
       s.setConfigOptions(res?.configOptions);
     } catch (err) {
       if (err instanceof AcpError) throw new AcpError(err.method, err.code, `agy rejected ${configId}=${value}: ${err.message}`);
@@ -399,21 +474,22 @@ export class Runtime {
    * command's prompt returns at once and the command fails as interrupted.
    */
   async command(s: AcpSession, text: string, config: { model?: string; piLevel?: string }, signal?: AbortSignal): Promise<any> {
+    this.activity(s);
     const mine = (s.command = {});
     const interrupted = () => new Error(`A new message interrupted ${text}.`);
     try {
       await this.applyConfig(s, config); // agy resets the model on resume
-      const proc = await this.ensure();
+      const proc = s.proc;
       if (signal?.aborted) throw new Error("Cancelled");
       if (s.command !== mine) throw interrupted(); // sent now, it would steer that message's reply
       const onAbort = () => proc.notify("session/cancel", { sessionId: s.id });
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        const result = await proc.request("session/prompt", { sessionId: s.id, prompt: [{ type: "text", text }] }, COMMAND_TIMEOUT_MS);
+        const result = await proc.request("session/prompt", { sessionId: s.id, prompt: [{ type: "text", text }] }, this.timing.commandTimeout);
         if (s.command !== mine) throw interrupted();
         return result;
       } catch (err) {
-        if (err instanceof AcpError && err.code === -32001) s.broken = true; // timed out: agy may never end it
+        if (s.command === mine && err instanceof AcpError && err.code === -32001) this.retire(s); // timed out: agy may never end it
         throw err;
       } finally {
         signal?.removeEventListener("abort", onAbort);
@@ -425,7 +501,9 @@ export class Runtime {
 
   /** Start a turn, or steer the running one: agy supersedes the previous prompt natively. */
   async prompt(s: AcpSession, blocks: any[]): Promise<Turn> {
-    const proc = await this.ensure();
+    this.activity(s);
+    if (this.sessions.get(s.id) !== s || !s.proc.alive || s.broken) throw new AcpExitError("agy session is no longer live");
+    const proc = s.proc;
     s.command = undefined; // agy ends a command's prompt when this one arrives
     let turn = s.activeTurn && !s.activeTurn.ended ? s.activeTurn : undefined;
     if (!turn) {
@@ -507,7 +585,7 @@ export class Runtime {
   private wakeCheck(s: AcpSession, turn: Turn): void {
     clearTimeout(turn.wakeTimer);
     turn.wakeTimer = undefined;
-    const wait = turn.wakeDelay(s.toolsRunning, this.timing);
+    const wait = turn.wakeDelay(s.foregroundToolsRunning, this.timing);
     if (wait !== undefined) turn.wakeTimer = setTimeout(() => this.finishTurn(s, turn, { result: turn.endResult }), wait);
   }
 
@@ -517,7 +595,7 @@ export class Runtime {
     turn.cancelled = true;
     s.stopped = true;
     turn.abort.abort(); // dismiss permission dialogs
-    this.proc?.notify("session/cancel", { sessionId: s.id });
+    s.proc.notify("session/cancel", { sessionId: s.id });
     // no prompt in flight to return "cancelled": end it here (agy stops the background command)
     if (turn.awaitingWake) this.finishTurn(s, turn, { result: turn.endResult });
   }
@@ -530,30 +608,37 @@ export class Runtime {
   /** One watchdog check; false once the turn is over. */
   watchdog(s: AcpSession, turn: Turn): boolean {
     if (turn.ended) return false;
-    const verdict = turn.watchdog(s.toolsRunning, performance.now(), this.timing);
+    const verdict = turn.watchdog(s.foregroundToolsRunning, performance.now(), this.timing);
     if (verdict === "ok") return true;
     if (verdict === "release") {
       // no cancel: the command may still be running, and agy's later report opens a new reply
       this.finishTurn(s, turn, { result: turn.endResult });
     } else {
-      this.cancel(s);
+      s.stopped = true;
+      s.proc.notify("session/cancel", { sessionId: s.id });
       this.endTurnNow(s, new Error(`agy produced no output for ${this.timing.watchdog / 60000} minutes; cancelled this turn`));
-      s.broken = true;
+      this.retire(s);
     }
     return false;
   }
 
+  retire(s: AcpSession): void {
+    s.broken = true;
+    void this.closeSession(s.id, s);
+  }
+
   // -- inbound ---------------------------------------------------------------
 
-  private onNotification(method: string, params: any): void {
+  private onNotification(proc: AcpProcess, method: string, params: any): void {
     if (method !== "session/update") return;
     const s = this.sessions.get(params?.sessionId);
     const u = params?.update;
-    if (!u || !s) return;
+    if (!u || s?.proc !== proc) return;
+    this.activity(s);
     // the command's own model call: not the close of a reply's step, nor the context size of one
     if (s.command && u.sessionUpdate === "usage_update") return;
-    if (!s.ephemeral) this.armIdle(); // agy working on its own (no prompt in flight) is use too
     let turn = s.turn && !s.turn.ended ? s.turn : undefined;
+    if (u.sessionUpdate === "tool_call_update" && s.tools.get(u.toolCallId)?.background) turn = undefined;
     const speaks = ["agent_message_chunk", "agent_thought_chunk", "plan"].includes(u.sessionUpdate)
       || (u.sessionUpdate === "tool_call" && !s.tools.has(u.toolCallId));
     if (!turn && speaks && !s.ephemeral && !s.stopped) {
@@ -613,11 +698,12 @@ export class Runtime {
     if (turn?.awaitingWake) this.wakeCheck(s, turn);
   }
 
-  private async onRequest(method: string, params: any): Promise<unknown> {
+  private async onRequest(proc: AcpProcess, method: string, params: any): Promise<unknown> {
     if (method !== "session/request_permission") throw new AcpError(method, -32601, `pi-agy-acp does not support ${method}`);
     const s = this.sessions.get(params?.sessionId);
     const cancelled = { outcome: { outcome: "cancelled" } };
-    if (!s) return cancelled;
+    if (s?.proc !== proc) return cancelled;
+    this.activity(s);
     const tc = params.toolCall ?? {};
     const isQuestion = typeof tc.toolCallId === "string" && tc.toolCallId.startsWith("interaction_");
     const options: any[] = Array.isArray(params.options) ? params.options : [];
@@ -631,6 +717,12 @@ export class Runtime {
       if (!deny && pick && tc.toolCallId) {
         const state = mergeToolUpdate(s.tools.get(tc.toolCallId), tc);
         s.tools.set(state.id, state);
+      } else {
+        const state = s.tools.get(tc.toolCallId);
+        if (state && !isFinished(state)) {
+          state.aborted = pick ? "Denied" : "Cancelled";
+          s.notifyTool(state.id);
+        }
       }
       return pick ? { outcome: { outcome: "selected", optionId: pick.optionId } } : cancelled;
     }
@@ -650,34 +742,35 @@ export class Runtime {
     } catch {
       return cancelled;
     } finally {
+      this.activity(s);
       if (turn) { turn.pendingPermissions--; turn.lastActivity = performance.now(); this.wakeCheck(s, turn); }
     }
   }
 
   private onExit(proc: AcpProcess, info: { code: number | null; signal: string | null; stderr: string }): void {
-    if (this.proc !== proc) return;
-    this.proc = undefined;
-    this.init = undefined;
-    this.lastExit = `code=${info.code} signal=${info.signal}`;
-    const err = new AcpExitError(`agy process exited (${this.lastExit}). It restarts and resumes the session on your next message; this turn is not resent automatically so it does not repeat actions.`);
+    this.procs.delete(proc);
+    const lastExit = `code=${info.code} signal=${info.signal}`;
+    const err = new AcpExitError(`agy process exited (${lastExit}). It restarts and resumes the session on your next message; this turn is not resent automatically so it does not repeat actions.`);
     for (const s of this.sessions.values()) {
-      s.settleTools((t) => { t.aborted = "agy process exited"; });
+      if (s.proc !== proc) continue;
+      clearTimeout(s.idleTimer);
+      this.sessions.delete(s.id);
+      s.owner = undefined;
+      s.settleTools((t) => { t.aborted = "agy process exited"; }, isFinished);
       this.endTurnNow(s, err);
     }
-    this.sessions.clear();
-    this.clearIdle();
   }
 
   // -- catalog ---------------------------------------------------------------
 
-  private afterSetup(res: any): void {
+  private afterSetup(res: any, { agyVersion }: AcpSession): void {
     const tier = res?._meta?.antigravity?.tier?.name;
     if (tier) this.catalog.tier = tier;
-    if (this.seenVersion && this.agyVersion && this.seenVersion !== this.agyVersion) {
-      this.versionNotice = `agy updated from ${this.seenVersion} to ${this.agyVersion}. Its ACP behavior can change between versions: if replies or tool cards look off, run pi-agy-acp's smoke test.`;
+    if (this.seenVersion && agyVersion && this.seenVersion !== agyVersion) {
+      this.versionNotice = `agy updated from ${this.seenVersion} to ${agyVersion}. Its ACP behavior can change between versions: if replies or tool cards look off, run pi-agy-acp's smoke test.`;
     }
-    this.seenVersion = this.agyVersion ?? this.seenVersion;
-    const stale = !this.catalog.fetchedAt || this.catalog.agyVersion !== this.agyVersion || Date.now() - this.catalog.fetchedAt > 24 * 3600_000;
+    this.seenVersion = agyVersion ?? this.seenVersion;
+    const stale = !this.catalog.fetchedAt || this.catalog.agyVersion !== agyVersion || Date.now() - this.catalog.fetchedAt > 24 * 3600_000;
     if (stale) void this.refreshCatalog().catch((err) => this.debug.write("catalog-error", String(err)));
   }
 
@@ -688,28 +781,24 @@ export class Runtime {
   }
 
   private async probeCatalog(): Promise<Catalog> {
-    let probe: AcpSession | undefined;
-    try {
-      const proc = await this.ensure();
-      const res = await proc.request("session/new", { cwd: os.homedir(), mcpServers: [] }, 60_000);
-      probe = new AcpSession(res.sessionId, os.homedir(), res);
-      probe.ephemeral = true;
-      this.sessions.set(probe.id, probe);
-      const models: Catalog["models"] = [];
-      const old = new Map(this.catalog.models.map((m) => [m.id, m]));
-      for (const o of probe.choices("model")) {
-        await this.setOption(probe, "model", o.value);
-        models.push({ id: o.value, name: o.name ?? o.value, levels: probe.values("thought_level"), contextWindow: old.get(o.value)?.contextWindow });
-      }
-      if (models.length) {
-        this.catalog = { ...this.catalog, v: 1, models, agyVersion: this.agyVersion, fetchedAt: Date.now() };
-        saveCatalog(this.catalogFile, this.catalog);
-        this.emitCatalog();
-      }
-      return this.catalog;
-    } finally {
-      if (probe) await this.closeSession(probe.id);
-    }
+    return this.disposable(async (proc, cwd, init) => {
+      const res = await proc.request("session/new", { cwd, mcpServers: [] }, 60_000);
+      const probe = new AcpSession(res.sessionId, cwd, res, proc, init);
+      try {
+        const models: Catalog["models"] = [];
+        const old = new Map(this.catalog.models.map((m) => [m.id, m]));
+        for (const o of probe.choices("model")) {
+          await this.setOption(probe, "model", o.value);
+          models.push({ id: o.value, name: o.name ?? o.value, levels: probe.values("thought_level"), contextWindow: old.get(o.value)?.contextWindow });
+        }
+        if (models.length) {
+          this.catalog = { ...this.catalog, v: 1, models, agyVersion: probe.agyVersion, fetchedAt: Date.now() };
+          saveCatalog(this.catalogFile, this.catalog);
+          this.emitCatalog();
+        }
+        return this.catalog;
+      } finally { await proc.request("session/close", { sessionId: probe.id }, 2000).catch(() => {}); }
+    });
   }
 
   private noteContextWindow(s: AcpSession, size: unknown): void {
@@ -729,32 +818,33 @@ export class Runtime {
 
   // -- lifecycle -------------------------------------------------------------
 
-  private clearIdle(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = undefined;
+  private activity(s: AcpSession): void {
+    s.lastActivity = performance.now();
+    this.armIdle(s);
   }
 
-  armIdle(): void {
-    this.clearIdle();
-    this.idleTimer = setTimeout(() => {
-      if (this.busy()) return this.armIdle();
-      void this.shutdown();
-    }, IDLE_SHUTDOWN_MS);
-    this.idleTimer.unref();
-  }
-
-  /** Work that keeps agy alive. A broken session's turn (Stop never settled) does not: agy may never end it. */
-  busy(): boolean {
-    return !!this.starting || !!this.proc?.busy || [...this.sessions.values()].some((s) => !s.broken && s.turn && !s.turn.ended);
+  private armIdle(s: AcpSession): void {
+    if (this.sessions.get(s.id) !== s) return;
+    clearTimeout(s.idleTimer);
+    const idle = this.timing.idleShutdown;
+    const delay = s.busy ? idle : Math.min(idle, s.pinRemaining(this.timing.maxIdlePin) ?? idle);
+    s.idleTimer = setTimeout(() => {
+      if (s.busy || (s.pinRemaining(this.timing.maxIdlePin) ?? 0) > 0) return this.armIdle(s);
+      void this.closeSession(s.id, s);
+    }, delay).unref();
   }
 
   async shutdown(): Promise<void> {
-    this.clearIdle();
-    const proc = this.proc;
-    if (!proc) return;
-    await Promise.all([...this.sessions.keys()].map((id) => this.closeSession(id)));
-    if (this.proc === proc) { this.proc = undefined; this.init = undefined; } // new work starts a fresh process
-    await proc.kill();
+    if (this.stopping) return this.stopping;
+    this.stopping = (async () => {
+      try {
+        await Promise.all([...this.closing.values(), ...Array.from(this.sessions.keys(), (id) => this.closeSession(id))]);
+      } finally {
+        await Promise.all([...this.procs].map((proc) => proc.kill()));
+        await Promise.allSettled(this.resuming.values());
+      }
+    })();
+    try { await this.stopping; } finally { this.stopping = undefined; }
   }
 }
 

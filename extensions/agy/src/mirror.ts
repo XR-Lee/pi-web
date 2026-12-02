@@ -44,8 +44,12 @@ export function mergeToolUpdate(prev: ToolState | undefined, u: any): ToolState 
   return s;
 }
 
+export function isFinished(s: ToolState): boolean {
+  return s.status === "completed" || s.status === "failed" || !!s.aborted;
+}
+
 export function isTerminal(s: ToolState): boolean {
-  return s.status === "completed" || s.status === "failed" || !!s.background || !!s.aborted;
+  return !!s.background || isFinished(s);
 }
 
 function inputOf(s: ToolState): Record<string, any> {

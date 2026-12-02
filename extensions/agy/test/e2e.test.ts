@@ -233,7 +233,7 @@ test("lost ACP session: new session with a bounded history transcript", async ()
   const { session, mock } = await createSession(env);
   await session.prompt("remember kiwi");
   await runtime().shutdown();
-  fs.writeFileSync(env.stateFile, "[]"); // agy forgot every session
+  fs.writeFileSync(env.stateFile, ""); // agy forgot every session
   await session.prompt("what fruit?");
   const prompt = env.prompts().at(-1).params.prompt;
   assert.match(prompt[0].text, /^<pi_conversation_history[\s\S]*remember kiwi[\s\S]*<\/pi_conversation_history>/);

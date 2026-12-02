@@ -3,8 +3,11 @@ import { isTerminal, type ToolState } from "./mirror.ts";
 
 /** Waits of the turn engine, in ms. Each runtime holds a copy; tests shorten theirs. */
 export const TIMING = {
+  idleShutdown: 10 * 60_000,
+  maxIdlePin: 4 * 60 * 60_000,
   /** After Stop: how long agy may take to end the turn before the session counts as broken. */
   cancelWait: 10_000,
+  commandTimeout: 5 * 60_000,
   /** No output, no running tool and no open question for this long: the turn is stuck. */
   watchdog: 600_000,
   /** After a background command finishes, how long agy may take to start its own report. */

@@ -96,8 +96,8 @@ test("loaded bindings stay cached without the disk file", (t) => {
 test("session lookup stops on the matching page", async () => {
   const rt = Object.create(Runtime.prototype);
   let calls = 0;
-  rt.ensure = async () => ({ request: async () => { calls++; return { sessions: [{ sessionId: "target" }], nextCursor: "more" }; } });
-  assert.equal(await rt.hasSessionId("target"), true);
+  const proc = { request: async () => { calls++; return { sessions: [{ sessionId: "target" }], nextCursor: "more" }; } };
+  assert.equal(await rt.hasSessionId(proc, "target"), true);
   assert.equal(calls, 1);
 });
 
@@ -343,7 +343,7 @@ test("config options are found by id, else by category, with grouped choices fla
   const s = new AcpSession("s", "/x", { configOptions: [
     { id: "model", category: "model", currentValue: "a", options: [{ name: "Group", options: [{ value: "a" }, { value: "b" }] }, { value: "c" }] },
     { id: "thinking_level", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
-  ] });
+  ] }, Object.create(AcpProcess.prototype), {});
   assert.deepEqual(s.values("model"), ["a", "b", "c"]);
   assert.deepEqual(s.values("thought_level"), ["low", "high"]);
   assert.equal(s.current("thought_level"), "low");

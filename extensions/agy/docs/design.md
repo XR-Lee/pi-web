@@ -10,8 +10,8 @@
 | # | 决定 | 结论 | 代价 / 备选 |
 |---|---|---|---|
 | D1 | agy 执行的工具在 pi-web 里怎么显示 | **只读镜像工具**：provider 发出 `agy_bash` / `agy_edit` / `agy_write` / `agy_read` / `agy_tool` 这几种 toolCall，对应的 pi 工具只等待 ACP 的结果，从不重做操作。这样 pi-web 能显示原生命令卡和并排 diff | pi 的历史里会留下合成的 toolCall 和 toolResult；一个 ACP turn 会被拆成多条 pi assistant 消息。备选是写进正文或 thinking，实现简单，但显示效果差 |
-| D2 | 进程模型 | **每个 pi 进程（pi-web server 或 TUI）共用一个 `agy acp`**，多个会话复用这个进程；空闲 30 分钟后退出（和 T3 Code 对 agy 的取值一致；常驻约 230 MB，重启后的第一个请求多等约 2.5 s 预热）。模型是按 ACP 会话设置的，所以共用一个进程也能同时跑多个模型。实测：同一个进程里，会话 A 用 flash、会话 B 用 claude-sonnet，同时各跑一个 `sleep 6` 工具，两个都在约 10.5 s 内完成，执行时间是重叠的 | 进程崩溃会影响所有会话（之后会自动 resume）。备选：`extraArgs: ["--process-per-session"]`，由 agy 自己按会话拆分 worker 进程 |
-| D3 | 权限 | 共享进程默认加 `--dangerously-skip-permissions`，登录不加；收到 ACP 请求时仍按 3.8 处理 | 未上报的请求无法由插件干预，也不保证 agy 会上报提问 |
+| D2 | 进程模型（0.6.0） | 每个 ACP 会话独占一个 `agy acp` 进程组，在会话的 cwd 懒启动；Runtime 共享注册表和缓存 | 并行聊天各付一次启动和内存成本；崩溃、回收和重启互不影响 |
+| D3 | 权限 | 会话进程默认加 `--dangerously-skip-permissions`，登录不加；收到 ACP 请求时仍按 3.8 处理 | 未上报的请求无法由插件干预，也不保证 agy 会上报提问 |
 | D4 | 发给 agy 的内容 | **只发用户输入和图片**，外加第 4 节列出的几类带标记的说明。不发 pi 的 system prompt，也不用 `systemPrompt.append` | agy 的约束由用户写在 agy 自己的规则文件里：项目级的 `AGENTS.md`/`GEMINI.md`/`.agents/rules/`，全局的在 `~/.gemini/` 下 |
 | D5 | fork、分支不一致或会话丢失时怎么接上 | 新建 ACP 会话，把**有界的历史转录**（6 万字符，带明确标记）放在第一条 prompt 前面。对话优先，工具只留“做了什么、结果如何”的一行摘要 | agy 原生的上下文（之前读过的文件等）不会带过去；读文件、搜索和工具输出的细节靠 agy 自己重读。备选：不 replay，从空白开始 |
 | D6 | 命名 | provider id 定为 **`antigravity`**，模型 id 用 agy 的基础模型 value（如 `antigravity/gemini-4-neon`），思考档位走 pi 的 thinking level。管理命令用较短的 `/agy` | 使用 `enabledModels` 时需要把这些模型加进去 |
@@ -29,9 +29,9 @@ pi-web Node 进程（多个 AgentSession）
  │           session_before_compact（压缩）、session_shutdown
  └─ globalThis[Symbol.for("pi-agy-acp")]  共享 Runtime（跨扩展实例只有一份）
       ├─ instances    活着的扩展实例，请求按所属的 agent run 找到自己的那个（见 3.1）
-      ├─ AgyProcess   懒启动 `agy acp`，独立进程组，崩溃后标记重启
+      ├─ procs        全部存活进程组，包括握手中和临时探测进程
       ├─ AcpConnection  NDJSON JSON-RPC，双向请求，pending 在退出时全部 reject
-      ├─ SessionHub   acpSessionId → 事件队列、当前 turn、工具状态表、配置缓存
+      ├─ SessionHub   acpSessionId → 专属进程、握手能力、空闲计时器、事件队列、当前 turn、工具状态表、配置缓存
       ├─ BindingStore ~/.pi/agent/pi-agy-acp/bindings/<piSessionId>.json
       ├─ Catalog      ~/.pi/agent/pi-agy-acp/catalog.json（模型、档位、slash 命令、版本）
       └─ DebugLog     ACP_DEBUG 抓包
@@ -96,7 +96,7 @@ provider 不能假定“注册它的那个实例”就是发请求的会话，�
 
 所以按**请求属于谁的 agent run** 来找：请求带的 `options.signal` 就是那个 run 的中止信号，和实例的 `ctx.signal` 是同一个对象时，这个请求才是该会话的聊天请求。找不到这样的实例就是维护类请求。已销毁会话的 ctx 一访问就抛错，遇到就把它从 `instances` 里去掉。
 
-子代理的 profile 没开 `load_extensions` 时（pi-web 内置的三个 profile 默认如此），子会话里没有本扩展的实例：它的请求都按维护类处理，能回答，但没有镜像卡片、只在收到权限请求时才能拒绝命令、每轮都是新的临时会话，工作目录取的是父会话的（不是子代理的隔离工作树）。要让子代理正常使用 agy 模型，profile 需要开 `load_extensions`。
+子代理选择由扩展提供的模型时，pi-web 会加载该 provider 扩展，不要求 profile 开启 `load_extensions`。聊天进程及 `session/new`、`session/resume` 均使用当前子会话的 cwd；隔离工作树迁移后按新目录冷恢复。只读工具预设对 agy 仍是建议，不是沙箱。
 
 维护类请求（压缩摘要、自动命名等）走一次性的临时 ACP 会话：只要文字，收到权限请求才拒绝（不能阻止未上报的操作），prompt 前带上只读说明（3.8），用完就 `session/close`；stopReason 的映射和正常对话相同，所以被配额拒绝或被 token 上限截断的摘要不会被保存。`disableContinuation` 的缓存预热请求直接返回空结果，不发给 agy；我们本来也不声明 promptCache。
 
@@ -238,7 +238,7 @@ steer 去重用的“已直接发给 agy 的输入”只放在内存里的 turn 
 - pi 的 `options.signal`（streamSimple）或镜像 execute 收到的 signal 被中止时，发送 `session/cancel` 通知。
 - 然后最多等 10 秒，等 prompt 返回（通常 stopReason 是 `cancelled`，也可能是 end_turn）。期间新到的事件丢弃。
 - 结束时发 `error(aborted)`。正在等待的权限请求一律回 `{outcome:"cancelled"}`。
-- 10 秒内没有收尾：把这个 ACP 会话标记为不可信，下一轮先 `session/close` 再 resume，不在这个会话上继续发送内容。
+- 10 秒内没有收尾：立即关闭并终止该进程，保留 binding，下一轮冷恢复；正常 Stop 不结束进程。
 
 ### 3.6 Steering（运行中继续发消息）
 
@@ -260,19 +260,19 @@ steer 去重用的“已直接发给 agy 的输入”只放在内存里的 turn 
 
 | 子命令 | 作用 |
 |---|---|
-| `status` | 版本、tier、进程 pid、当前绑定的会话 |
+| `status` | 版本、tier、当前进程 pid、存活进程总数、当前绑定的会话 |
 | `models refresh` | 重新探测模型目录 |
 | `login` | 见 3.10 |
 | `new` | 放弃当前 ACP 会话，下次发送时新建 |
 | `compact` | 只让 agy 压缩它自己的上下文（见 3.13） |
 | `debug on\|off` | 开关抓包 |
-| `restart` | 杀掉并重启 agy 进程 |
+| `restart` | 释放当前会话的 agy 进程（不影响其他对话），下次消息冷恢复 |
 
 不带参数的 `/agy` 会弹出子命令列表（pi-web 没有参数补全）。
 
 ### 3.8 权限
 
-**共享 `agy acp` 默认加 `--dangerously-skip-permissions`，登录不加（D3）。** 插件仅在收到 ACP 请求时才能干预，不能阻止 agy 未上报就执行的操作。
+**会话 `agy acp` 默认加 `--dangerously-skip-permissions`，登录不加（D3）。** 插件仅在收到 ACP 请求时才能干预，不能阻止 agy 未上报就执行的操作。
 
 - 聊天收到普通 `session/request_permission` 时，回复 agy 给出的 `allow_once`（没有这一项时用 `allow_always`）。工具卡上不额外标注。
 - 维护类会话（比如压缩摘要用的临时会话）或已按 Stop 的回合收到普通权限请求时拒绝（有 `reject_once` 则使用，否则取消）。Stop 仍发送 `session/cancel`（见 3.5）。
@@ -282,18 +282,18 @@ steer 去重用的“已直接发给 agy 的输入”只放在内存里的 turn 
 ### 3.9 进程管理
 
 - **懒启动**：factory 和模型列表都不会启动 agy；第一次真正的请求或 `/agy` 子命令才会。
-- **启动参数**：共享进程默认用 `agy acp --dangerously-skip-permissions`，再附加 `extraArgs`；工作目录为 `homedir`，启用 `detached`，stdio 用管道。
+- **启动参数**：会话进程默认用 `agy acp --dangerously-skip-permissions`，再附加 `extraArgs`；工作目录为 会话实际 cwd，启用 `detached`，stdio 用管道。
   - `detached: true` 让 agy 拥有独立的进程组，pgid 等于它的 pid。
   - 环境变量继承当前进程，但去掉 `PI_*`（不把 pi 的会话信息泄露给 agy 运行的命令）和 `NODE_OPTIONS`（pi-web 的 proxy bootstrap 不该注入到 agy 的 node 子进程里）；代理变量保留。
   - agyPath 的查找顺序：配置项 → `PI_AGY_BIN` → PATH 里的 `agy` → `~/.local/bin/agy`。
-- **复用**：整个 pi 进程共用一个 agy 进程（挂在 `globalThis` 上），多个会话靠 sessionId 复用它。`initialize` 只做一次，结果缓存下来。model、thought_level 和 mode 都是**按 ACP 会话**设置的，所以不同的 pi 会话可以同时用不同的模型并行工作（已实测，见 D2）。
-- **崩溃**：进程 `exit` 时，所有 pending RPC 都 reject；正在进行的 turn 结束为 `error`，提示“agy 进程退出（code/signal），下次发送会自动重启并接回会话”；所有 binding 标记为需要 resume。**不自动重发**那条 prompt，因为它可能已经产生了副作用。下一次请求时再重新拉起进程。
+- **复用**：仅复用同一 ACP 会话的健康进程。冷恢复先在新进程上 `initialize`、`session/list`，确认 id 存在后再 `session/resume`；同一 id 的并发恢复只启动一次。
+- **崩溃**：进程 `exit` 时，所有 pending RPC 都 reject；正在进行的 turn 结束为 `error`，提示“agy 进程退出（code/signal），下次发送会自动重启并接回会话”；该会话保留 binding，其他会话不受影响。**不自动重发**那条 prompt，因为它可能已经产生了副作用。下一次请求时再重新拉起进程。
 - **卡死保护**：一个 turn 在 10 分钟内没有任何事件，且没有正在进行的工具或待处理的权限请求时，判定为卡死：发 cancel，并以 error 结束。静默时长用单调时钟（`performance.now()`）计算：在 Linux 上主机休眠和手动调整系统时间都不算静默（agy 也在睡），pi 自己的事件循环被阻塞则照常计入；后台命令 30 分钟的上限同样如此。
 - **版本变化**：agy 会自己更新。握手报告的版本和上次运行记下的不同时，在下一次对话里提示一次，提醒协议行为可能有变。
-- **空闲退出**：没有活动 turn（已判定 broken 的会话不算，agy 可能永远不回它的 prompt）、超过 30 分钟既没有请求也没有 agy 的 `session/update` 时（agy 主动工作期间不会被回收），先 `session/close` 关闭所有会话，再结束进程。
+- **空闲退出**：每个会话独立计时，不看标签页租约。10 分钟无活动时，如有活动 turn、命令或配置请求则续期；只有后台工具或待答权限时，从最后一次活动起最多保护 4 小时（单调时钟）。新 prompt、命令、更新或权限活动重置预算。否则关闭会话并终止进程组，保留 binding。通过宿主可选的 liveness 注册表保护仍有工作的分支，避免无标签页时被宿主的空闲计时器提前回收；显式关闭仍立即释放所有分支和握手中的进程。
 - **退出清理**：
-  - 正常路径：`session_shutdown`（最后一个实例退出时）→ 关闭会话 → 关闭 stdin → 对进程组发 `SIGTERM`（`kill(-pgid)`）→ 2 秒后还在就 `SIGKILL`。
-  - 兜底：在 `process.on("exit")` 里同步执行 `kill(-pgid, SIGTERM)`。
+  - 正常路径：`session_shutdown` → 关闭该实例的所有分支和未完成的握手 → 关闭 stdin → 对进程组发 `SIGTERM`（`kill(-pgid)`）→ 2 秒后还在就 `SIGKILL`。
+  - 兜底：在 `process.once("exit")` 里对所有已跟踪的进程组同步执行 `kill(-pgid, SIGKILL)`。
   - 如果 pi 被 SIGKILL：stdin 的管道会断开，实测 agy 会因此自己退出。
 - **不碰别人的进程**：只向自己拉起的那个 pgid 发信号，不用 `pkill`，不扫描进程名。`~/.antigravity-hub-server` 是另一个独立的进程树，实测 agy acp 不会连接它。
 
@@ -307,7 +307,7 @@ steer 去重用的“已直接发给 agy 的输入”只放在内存里的 turn 
   1. 运行 `agy acp --login`（不加 `--dangerously-skip-permissions`），环境里去掉 `DISPLAY` 和 `WAYLAND_DISPLAY`，让它打印登录链接，而不是尝试打开本地浏览器。
   2. 从输出里提取 Google 授权链接，用 `ctx.ui.input` 弹框：标题里放这个链接，用户打开、授权后把授权码粘贴回来。
   3. 把授权码写进它的 stdin，等进程退出。
-  4. 重启共享进程，并用 `session/list` 验证登录是否成功。
+  4. 释放全部 ACP 进程。与模型目录探测一样，在新的空临时目录启动一次性进程；用 `session/list` 验证登录，随后终止进程并删除目录。
   
   全程只使用官方的登录流程，不读取也不复制 token。输出的具体格式会在实现时用临时 HOME 实测确认，不会碰已经登录的 profile。
 - **其他错误**：
@@ -365,8 +365,8 @@ agy 按用户要求调用 pi-web 的子代理。父会话的委派卡片可以�
   - `steer_subagent`（`agent_id`、`message`）：向正在运行的子代理补充指令。
   - `abort_subagent`（`agent_id`）：停止排队或运行中的子代理，保留记录以便查看或恢复。查询、补充指令和停止都由宿主按 token 绑定的父会话校验归属。
 - **agy 的差异**：MCP 调用最多 180 秒，`Agent` 只能后台运行，不提供 `run_in_background` 或 `timeout_ms`。`get_subagent_result` 在 `wait: true` 时默认等 120 秒，超过 170 秒的值截断为 170 秒。只在用户明确要求用 pi 子代理或 pi 模型时委派。委派后不必等待、轮询或执行命令，更不要重做已委派的工作；要接手，先用 `abort_subagent` 并确认已停止。
-- **固定挂载配置**：server 名是 `pi_<完整 pi 会话 id 的 sha256 前 16 位>`，token 也按 pi 会话固定（pi 进程内存里）。agy 给配置不同的同名 server 加哈希后缀、重启后哈希会变，名字一变，模型照抄历史里的旧名就会收到 agy 的 `unknown tool`；配置每次相同，名字就跨 agy 重启、挂载顺序、resume 和 `/tree` 都不变，agy 也直接复用已在跑的 relay（实测见 research 13 节）。token 只用来认会话：能读到它的只有同一系统用户的进程，它们本来就能直接操作 pi。
-- **调用方校验**：agy 按工具名在整个进程里路由，不分会话。fork 出来的会话照抄历史里父会话的工具名，就会打到父会话的 relay。所以 `tools/call` 按 `_meta` 的 `conversation_id` 和 `root_conversation_id`（agy 内置子代理只有 root 是我们的）找调用方的 ACP 会话，至少找到一个、且每个的 owner 都是 token 绑定的 pi 会话时才服务，否则拒绝。
+- **固定挂载配置**：server 名是 `pi_<完整 pi 会话 id 的 sha256 前 16 位>`，token 也按 pi 会话固定（pi 进程内存里）。agy 给配置不同的同名 server 加哈希后缀、重启后哈希会变，名字一变，模型照抄历史里的旧名就会收到 agy 的 `unknown tool`；配置每次相同，名字就跨 agy 重启、挂载顺序、resume 和 `/tree` 都不变，旧会话仍可使用历史里的工具名（实测见 research 13 节）。token 只用来认会话：能读到它的只有同一系统用户的进程，它们本来就能直接操作 pi。
+- **调用方校验**：agy 按工具名在整个进程里路由，不分会话。虽然会话已有进程隔离，仍保留原有的归属校验： `tools/call` 按 `_meta` 的 `conversation_id` 和 `root_conversation_id`（agy 内置子代理只有 root 是我们的）找调用方的 ACP 会话，至少找到一个、且每个的 owner 都是 token 绑定的 pi 会话时才服务，否则拒绝。
 - **卡片**：只有 `Agent` 的发起和恢复会链接到子会话。agy 在 MCP 调用前发工具卡，也可能发权限请求，工具名为 `mcp_pi_<16位hex>_Agent`（旧会话历史里的 `mcp_pi_Agent`、`mcp_pi_<hex>_Agent` 也认）。插件把卡片 id 传给宿主作父工具调用，把返回的 `kind: "pi-web-subagent"` details 放进镜像结果。另外三个工具的卡片标题为 `pi agent: get result | steer | stop`，镜像结果带 `kind: "pi-web-subagent-followup"`，pi-web 据此不把它们计入本轮的工具数。
 - **结果投递**：pi-web 的 wave 自动把完成通知作为 `pi-web:subagent-notification` 自定义消息投递给父会话，跨回合也会送达。空闲时用 follow-up 开新一轮，运行中用 steer。pi 把通知转成用户文本，provider 按普通消息发给 agy，不加特判。`agy-wake` 只用于显示 agy 自己的后台汇报，仍由 `context` 钩子过滤。
 - **停止**：遵守 pi-web 原生规则。父会话按 Stop 不停子代理，只暂停通知投递，直到用户下一次发消息。要停子代理，用 `abort_subagent` 或点进子会话停止。
@@ -397,7 +397,7 @@ agy 按用户要求调用 pi-web 的子代理。父会话的委派卡片可以�
 { "agyPath": null, "extraArgs": [] }
 ```
 
-replay 上限（6 万字符）、空闲退出（30 分钟）、卡死保护（10 分钟）、取消等待（10 秒）都是代码里的常量，没人需要调就不做成配置。turn 引擎的几个等待时长放在 Runtime 的 `timing` 上，只是为了让测试把它们调短。
+replay 上限（6 万字符）、空闲退出（10 分钟，后台静默保护 4 小时）、卡死保护（10 分钟）、取消等待（10 秒）都是代码里的常量，没人需要调就不做成配置。turn 引擎的几个等待时长放在 Runtime 的 `timing` 上，只是为了让测试把它们调短。
 
 `extraArgs` 留给 `--disable-telemetry`、`--sandbox`、`--process-per-session` 这类参数，默认为空。
 
@@ -447,7 +447,7 @@ pi-web 已经把 `<来源>_bash/read/edit/write` 这类镜像工具显示成对�
 - [ ] 登录只走官方流程（`agy` 或 `agy acp --login`）；不读取、复制、导出或上传 `~/.gemini` 下的任何凭据或 token；不实现多账号轮换。
 - [ ] `clientInfo` 如实写 `pi-agy-acp`，不冒充 zed、IDE 或其他客户端。
 - [ ] 不读取或修改 agy 私有的 SQLite、对话库和 brain 目录。
-- [ ] 共享进程默认用 `--dangerously-skip-permissions`，登录不加；仅在收到 ACP 请求时按 3.8 应答，不改 agy 的权限配置。
+- [ ] 会话进程默认用 `--dangerously-skip-permissions`，登录不加；仅在收到 ACP 请求时按 3.8 应答，不改 agy 的权限配置。
 - [ ] 不向 agy 注入隐藏指令：prompt 里只有第 4 节列出的内容，并且可以通过 ACP_DEBUG 核对。
 - [ ] 不规避配额和限流：遇到 429 或配额错误不自动重试、不循环重试，原样告知用户；模型探测只用配置 RPC，不发 prompt。
 - [ ] 只管理自己拉起的进程组；不碰 `~/.antigravity-hub-server`、`language_server` 或其他 agy 进程；退出时清理干净（有测试覆盖）。
@@ -472,14 +472,14 @@ pi-web 已经把 `<来源>_bash/read/edit/write` 这类镜像工具显示成对�
 1. **镜像方案依赖 pi 的内部行为**：hiddenDeclarations 下的工具仍然能执行，这一点有源码依据，但还要靠 E2E 测试锁住；responseId 能否保存到下一轮也一样。pi 升级后可能失效，所以 E2E 测试要跟着 pi 版本一起跑。
 2. **agy 1.5.x 的行为变化**：比如 steer 的语义、load 一个不存在的 id 也会成功。agy 会自己更新，版本变化时提示一次（3.9），需要时重新跑冒烟测试。
 3. **压缩和维护类请求**走临时会话，结果质量取决于 agy。agy 自己有 1M 的上下文窗口，也能自动压缩，pi 的自动压缩很少会被触发；触发时和手动压缩走同一条路（3.13）。
-4. **共享进程**：一个会话把进程搞崩，所有会话的当前 turn 都会失败（之后能自动 resume）。如果实际遇到，再开 `processPerSession`。
+4. **进程成本**：每个并行会话独立预热并占用内存；空闲释放不会删除 binding。
 
 ## 11. 实现状态与验证
 
 | 项 | 状态 | 验证方式 |
 |---|---|---|
 | D1 镜像工具（隐藏声明但可执行） | 已实现 | e2e：工具卡片、diff；用 `transformContext` 确认镜像工具对模型不可见；pi-web 截图：命令卡、并排 diff |
-| D2 共享进程、懒启动、空闲退出、进程组清理 | 已实现 | e2e：孙进程被清理；pi-web 退出后没有残留的 agy；hub 的 `language_server` 不受影响 |
+| D2 会话独立进程、懒启动、空闲退出、进程组清理 | 已实现 | e2e：孙进程被清理；pi-web 退出后没有残留的 agy；hub 的 `language_server` 不受影响 |
 | D3 默认跳过权限审批，保留 ACP 回调 | 见 3.8 | e2e 用假 agy 验证收到请求后的应答，不保证真实 agy 会发送请求 |
 | 恢复：先 list 再 resume，并重新设置配置 | 已实现 | e2e；真实 agy：smoke 测试，以及 pi-web 重启后 agy 仍记得之前用过的工具 |
 | 会话丢失、fork、/tree、压缩 | 已实现 | e2e（tree.test.ts / e2e.test.ts） |
@@ -497,4 +497,4 @@ pi-web 已经把 `<来源>_bash/read/edit/write` 这类镜像工具显示成对�
 与设计的偏差：
 
 - ACP turn 中间的 toolUse 消息 usage 记为 0，只有最后一条消息带上上下文占用（避免 pi 的统计把用量重复累加）。
-- 模型目录探测会在 `~` 下开一个临时会话，用完就 close；它仍然会出现在 agy 的会话列表里，每 24 小时最多一次。
+- 模型目录探测会在新的空临时目录里启动专属进程，用完关闭会话、终止进程并删除目录；它仍然会出现在 agy 的会话列表里，每 24 小时最多一次。

@@ -14,7 +14,7 @@ const STATE = process.env.FAKE_STATE;
 const AUTH_FLAG = STATE ? `${STATE}.authed` : undefined;
 const AUTHED = process.env.FAKE_AUTH !== "0" || (!!AUTH_FLAG && fs.existsSync(AUTH_FLAG));
 const args = process.argv.slice(2);
-if (LOG) fs.appendFileSync(LOG, JSON.stringify({ argv: args }) + "\n");
+if (LOG) fs.appendFileSync(LOG, JSON.stringify({ argv: args, cwd: process.cwd(), pid: process.pid }) + "\n");
 
 if (args.includes("--login")) {
   process.stdout.write("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=x\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n");
@@ -36,7 +36,7 @@ const MODELS: Record<string, string[]> = {
 
 function serve() {
   const sessions = new Map<string, { model: string; level: string; mode: string }>();
-  const known = new Set<string>(STATE && fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, "utf8")) : []);
+  const known = new Set<string>(STATE && fs.existsSync(STATE) ? fs.readFileSync(STATE, "utf8").split("\n").filter(Boolean) : []);
   let counter = 0;
   let reqId = 0;
   const waiting = new Map<string | number, (v: any) => void>();
@@ -49,7 +49,6 @@ function serve() {
   const send = (m: any) => process.stdout.write(JSON.stringify(m) + "\n");
   const update = (sessionId: string, u: any) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const persist = () => { if (STATE) fs.writeFileSync(STATE, JSON.stringify([...known])); };
   const ask = (method: string, params: any) => new Promise<any>((resolve) => {
     const id = String(++reqId);
     waiting.set(id, resolve);
@@ -90,6 +89,7 @@ function serve() {
       u({ sessionUpdate: "usage_update", used: 1234, size: 1048576 });
       send({ jsonrpc: "2.0", id: run.promptId, result: { stopReason, usage: { inputTokens: 900, outputTokens: 34, cachedReadTokens: 6000, cachedWriteTokens: 50, thoughtTokens: 20, totalTokens: 99999 } } });
     };
+    if (text.trim() === "/compact" && process.env.FAKE_HANG_COMPACT) { running.delete(sessionId); return; }
     if (text.trim() === "/compact") {
       // like agy 1.5.14: no updates at all, only the prompt result
       const slow = slowCompact;
@@ -248,6 +248,7 @@ function serve() {
         await sleep(200);
         // agy keeps going briefly after Stop: neither may open a reply or get permission
         u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "late chunk" } });
+        u({ sessionUpdate: "tool_call", toolCallId: "late", status: "pending", kind: "execute" });
         const late = await ask("session/request_permission", { sessionId, toolCall: { toolCallId: "late", kind: "execute", title: "rm -rf build", rawInput: { CommandLine: "rm -rf build" } }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
         if (LOG) fs.appendFileSync(LOG, JSON.stringify({ lateOutcome: late?.outcome?.optionId ?? late?.outcome?.outcome }) + "\n");
         return;
@@ -333,8 +334,7 @@ function serve() {
       case "subagent": {
         // Like agy: announce each card, ask permission, then call MCP.
         const scenario = /SCRIPT:subagent (\w+)/.exec(text)?.[1];
-        // like agy, which routes MCP tool names process-wide: reach another session's server by its name
-        const server = (scenario === "foreign" ? [...mcpServers].findLast(([id, s]) => id !== sessionId && s.length)?.[1] : mcpServers.get(sessionId))?.[0];
+        const server = mcpServers.get(sessionId)?.[0];
         if (!server) {
           u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "no pi tool" } });
           return finish("end_turn");
@@ -373,8 +373,8 @@ function serve() {
             : { prompt: "review a.ts", description: "review a.ts", subagent_type: "explore", model: "claude/opus", input_files: ["a.ts", "notes.txt"], isolation: "worktree" },
         }];
         // agy's own subagents call with their own conversation id under ours as the root
-        const caller = scenario === "stranger" || scenario === "agychild" ? "unknown-conversation" : sessionId;
-        const other = [...mcpServers].findLast(([id, s]) => id !== sessionId && s.length)?.[0];
+        const other = /SCRIPT:subagent foreign(?:root)? (\S+)/.exec(text)?.[1];
+        const caller = scenario === "foreign" ? other : scenario === "stranger" || scenario === "agychild" ? "unknown-conversation" : sessionId;
         const root = scenario === "foreignroot" ? other : scenario === "agychild" ? sessionId : caller;
         const meta = { "antigravity.google/conversation_id": caller, "antigravity.google/root_conversation_id": root };
         for (const { id, name, args } of calls) {
@@ -441,7 +441,7 @@ function serve() {
   rl.on("line", (line) => {
     if (!line.trim()) return;
     const msg = JSON.parse(line);
-    if (LOG) fs.appendFileSync(LOG, JSON.stringify(msg) + "\n");
+    if (LOG) fs.appendFileSync(LOG, JSON.stringify({ ...msg, pid: process.pid }) + "\n");
     if (!msg.method) {
       waiting.get(msg.id)?.(msg.result);
       waiting.delete(msg.id);
@@ -452,13 +452,15 @@ function serve() {
     const p = msg.params ?? {};
     const needAuth = !AUTHED && msg.method.startsWith("session/");
     if (needAuth && msg.id !== undefined) return fail(-32000, "Authentication required");
+    if (msg.method === process.env.FAKE_PAUSE_OPEN) return;
+    if (msg.method === process.env.FAKE_FAIL_RPC) return fail(-32602, "test RPC failure");
     switch (msg.method) {
       case "initialize":
         return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false, embeddedContext: true }, sessionCapabilities: { resume: {}, close: {}, list: {} } }, agentInfo: { name: "Antigravity ACP Server", version: "1.5.14-fake" }, authMethods: [{ id: "oauth-personal", name: "Log in with Google" }] });
       case "session/new": {
         const id = `fake-${process.pid}-${++counter}`;
         known.add(id);
-        persist();
+        if (STATE) fs.appendFileSync(STATE, id + "\n");
         mcpServers.set(id, p.mcpServers ?? []);
         return reply(setup(id));
       }

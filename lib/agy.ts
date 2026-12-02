@@ -1,6 +1,6 @@
 import { accessSync, constants, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { getAgentDir, type SettingsManager } from "@earendil-works/pi-coding-agent";
 import { samePath } from "./paths";
 
@@ -67,8 +67,9 @@ export function findAgyCli(agentDir = getAgentDir()): string | null {
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
+      const absolute = resolve(candidate);
+      accessSync(absolute, constants.X_OK);
+      if (statSync(absolute).isFile()) return absolute;
     } catch {
       // not executable here
     }

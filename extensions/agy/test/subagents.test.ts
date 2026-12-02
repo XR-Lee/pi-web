@@ -184,13 +184,14 @@ test("result, steer and abort use the token's parent session and do not link the
 test("a call from another session, or from one we cannot place, is refused", async () => {
   const { session: owner } = await createSession(env);
   allowed.add(owner.sessionManager.getSessionId());
-  await owner.prompt("SCRIPT:text"); // its ACP session holds a server whose relay has not connected yet
+  await owner.prompt("SCRIPT:text");
+  const foreign = env.prompts().at(-1).params.sessionId;
   const { session } = await createSession(env);
   allowed.add(session.sessionManager.getSessionId());
   for (const script of ["SCRIPT:subagent foreign", "SCRIPT:subagent stranger", "SCRIPT:subagent foreignroot", "SCRIPT:subagent agychild"]) {
     const from = calls.length;
     const seen = session.messages.length;
-    await session.prompt(script);
+    await session.prompt(`${script} ${foreign}`);
     const result = session.messages.slice(seen).find((m: any) => m.role === "toolResult" && m.toolCallId === "call_sub");
     if (script.endsWith("agychild")) { // agy's own subagent, rooted in this session: served
       assert.deepEqual(calls.slice(from).map((c) => [c.method, c.request.parentSessionId]), [["start", session.sessionManager.getSessionId()]]);

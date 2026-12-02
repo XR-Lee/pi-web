@@ -62,14 +62,28 @@ test("agy crashes during a mirror wait: the error shows, no restart without new 
   const { session } = await createSession(env);
   const run = session.prompt("SCRIPT:longtool");
   await until(() => session.messages.some((m: any) => m.role === "assistant" && m.content.some((c: any) => c.type === "toolCall")), 5000);
-  const spawnsBefore = runtime().proc ? 1 : 0;
-  process.kill(runtime().proc.pid, "SIGKILL");
+  const id = env.prompts().at(-1).params.sessionId;
+  process.kill(runtime().sessions.get(id).proc.pid, "SIGKILL");
   await run;
   const last = assistants(session).at(-1);
   assert.equal(last.stopReason, "error");
   assert.match(last.errorMessage, /agy process exited/);
-  assert.equal(runtime().proc, undefined, "not restarted just to drain");
-  assert.equal(spawnsBefore, 1);
+  assert.ok(!runtime().sessions.has(id), "not restarted just to drain");
+});
+
+test("/agy restart during a mirror wait drains without a cold resume", async () => {
+  const { session } = await createSession(env);
+  const run = session.prompt("SCRIPT:longtool");
+  await until(() => session.messages.some((m: any) => m.role === "assistant" && m.content.some((c: any) => c.type === "toolCall")));
+  const id = env.prompts().at(-1).params.sessionId;
+  const before = env.frames().length;
+  await session.prompt("/agy restart");
+  await run;
+  assert.ok(!env.frames().slice(before).some((f) => f.method === "session/resume"));
+  assert.ok(!runtime().sessions.has(id));
+  await session.prompt("next after restart");
+  assert.equal(env.prompts().at(-1).params.sessionId, id);
+  assert.match(lastText(session), /next after restart$/);
 });
 
 test("/agy new while agy is working ends the turn instead of hanging", async () => {
@@ -81,16 +95,18 @@ test("/agy new while agy is working ends the turn instead of hanging", async () 
   assert.notEqual(assistants(session).at(-1).stopReason, "stop");
 });
 
-test("a prompt agy never answers after Stop does not keep agy from idle shutdown", { timeout: 20_000 }, async () => {
+test("a prompt agy never answers after Stop immediately releases its process", { timeout: 20_000 }, async () => {
   const { session } = await createSession(env);
   const run = session.prompt("SCRIPT:hang");
   await until(() => promptsWith("SCRIPT:hang").length === 1, 5000);
+  const wedged = runtime().sessions.get(promptsWith("SCRIPT:hang")[0].params.sessionId);
   await sleep(200);
   await session.abort();
   await run; // gives up after the cancel wait
   const rt = runtime();
   assert.equal(assistants(session).at(-1).stopReason, "aborted");
-  assert.equal(rt.busy(), false, "the abandoned prompt must not hold the process");
+  assert.ok(!rt.sessions.has(wedged.id));
+  await until(() => !wedged.proc.alive);
   await session.prompt("after hang");
   assert.match(lastText(session), /echo\[.*\]: after hang/, "the broken session is replaced and works");
 });
@@ -114,7 +130,7 @@ test("a background command whose final status never comes stops holding the repl
   const result = session.messages.find((m: any) => m.role === "toolResult" && m.toolCallId === "bgx");
   assert.match(result.content[0].text, /Still running in the background/);
   assert.equal(assistants(session).at(-1).stopReason, "stop");
-  assert.equal(rt.busy(), false);
+  assert.equal(s.proc.busy, false);
   assert.ok(!env.frames().some((f) => f.method === "session/cancel" && f.params.sessionId === s.id), "the command is not cancelled");
 });
 
@@ -153,7 +169,16 @@ test("after Stop, a denied late command neither wakes the session nor holds the 
   assert.equal(env.frames().find((f) => f.lateOutcome).lateOutcome, "deny");
   await sleep(500);
   assert.ok(!session.messages.some((m: any) => m.role === "custom" && m.customType === "agy-wake"));
-  assert.equal(runtime().sessions.get(sid).toolsRunning, false, "a denied command will never report completion");
+  const rt = runtime();
+  const s = rt.sessions.get(sid);
+  assert.equal(s.toolsRunning, false, "a denied command will never report completion");
+  assert.equal(s.tools.get("late").aborted, "Denied");
+  const previous = rt.timing.idleShutdown;
+  try {
+    rt.timing.idleShutdown = 60;
+    await rt.resumeSession(s.id, s.cwd);
+    await until(() => !s.proc.alive);
+  } finally { rt.timing.idleShutdown = previous; }
   await session.prompt("after stop");
   assert.equal(env.prompts().at(-1).params.sessionId, sid);
   assert.match(lastText(session), /after stop$/);
@@ -186,20 +211,11 @@ test("a question during agy's own report waits for the user instead of ending on
 
 test("agy's own multi-step work after a background command stays one reply and keeps agy alive", async () => {
   const { session } = await createSession(env);
-  const rt = runtime();
-  const armed: number[] = [];
-  const orig = rt.armIdle;
-  rt.armIdle = function (this: any) { armed.push(Date.now()); return orig.call(this); };
   const t0 = Date.now();
-  try {
-    await session.prompt("SCRIPT:bgsteps");
-  } finally {
-    rt.armIdle = orig;
-  }
+  await session.prompt("SCRIPT:bgsteps");
   assert.ok(Date.now() - t0 < 10_000, "agy's closing usage_update ends the reply soon, not the silence fallback");
   assert.ok(!session.messages.some((m: any) => m.role === "custom" && m.customType === "agy-wake"), "a silent step must not split the work into wake replies");
   assert.match(lastText(session), /all steps done/);
-  assert.ok(armed.some((t) => t - t0 > SETTLE * 2), "agy's unprompted updates push idle shutdown back");
 });
 
 test("a command agy reruns on its own holds the reply until agy reports on it", async () => {

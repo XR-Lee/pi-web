@@ -162,7 +162,10 @@ test("a request made with the session's id outside its agent run (pi-web auto-na
     initialState: { systemPrompt: src.state.systemPrompt, model: src.state.model, thinkingLevel: src.state.thinkingLevel, tools: [], messages: src.state.messages.filter((m: any) => m.role !== "user" || !JSON.stringify(m.content).includes("SCRIPT:slow")) },
     convertToLlm: src.convertToLlm, transformContext: src.transformContext, streamFn: src.streamFunction, getApiKey: src.getApiKey, sessionId: src.sessionId,
   } as any);
-  await busyNamer.prompt("Create a concise title for this session, again.");
+  await busyNamer.prompt("SCRIPT:fail429");
+  assert.equal((busyNamer.state.messages.at(-1) as any).stopReason, "error");
+  const failedPid = env.prompts().at(-1).pid;
+  await until(() => ![...runtime().procs].some((proc) => proc.pid === failedPid));
   assert.notEqual(promptSid(), sid, "the running reply is not steered by the title request");
   await run;
   assert.match(lastText(session), /chunk29 $/, "the reply ran to its end");
@@ -195,6 +198,7 @@ test("pi compaction also compacts the agy session, then summarizes as before", a
   assert.equal(fresh[0].params.sessionId, sid, "agy compacts first");
   const summary = fresh.find((f) => f.params.sessionId !== sid);
   assert.ok(summary, "pi's summary still runs, in a throwaway session");
+  await until(() => ![...runtime().procs].some((proc) => proc.pid === summary.pid));
   assert.ok(env.frames().some((f) => f.method === "session/close" && f.params.sessionId === summary.params.sessionId));
   assert.ok(session.sessionManager.getEntries().some((e: any) => e.type === "compaction"));
   await session.prompt("after compaction");

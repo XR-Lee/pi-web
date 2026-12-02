@@ -175,12 +175,14 @@ async function run(registered: Instance, model: Model<any>, messages: any[], opt
   if (!inst) return runEphemeral(rt, model, messages, options, stream, cwd);
   const ctx = inst.ctx();
   const own = inst.sessionId()!;
+  const generation = inst.generation;
 
   const signal = options.signal;
   let writer: Writer | undefined;
   let file: BindingFile | undefined;
   let b: Binding | undefined;
   try {
+    generation?.throwIfAborted();
     file = rt.store.load(own);
     const match = matchBinding(file, messages);
     let session: AcpSession | undefined;
@@ -192,23 +194,32 @@ async function run(registered: Instance, model: Model<any>, messages: any[], opt
       inputs = newInputs(messages, match.anchor);
       // a turn this instance is still draining (e.g. agy crashed during a mirror wait) comes first
       const attached = inst.session();
-      session = attached?.id === b.acpSessionId && attached.activeTurn ? attached : await rt.resumeSession(b.acpSessionId, b.cwd, inst);
+      const drain = attached?.id === b.acpSessionId && attached.activeTurn && !inputs.length;
+      if (!inputs.length && !drain) return finish(rt, file, b, new Writer(stream, model, newResponseId(b.acpSessionId)), "stop");
+      session = drain ? attached : await rt.resumeSession(b.acpSessionId, ctx.cwd, inst);
+      generation?.throwIfAborted();
       if (!session) {
         history = match.anchor >= 0 ? messages.slice(0, match.anchor + 1).filter((m) => m.role !== "system") : splitFresh(messages).history;
         notice = "The previous agy session no longer exists; started a new one with the earlier conversation transcript.";
-        file.bindings = file.bindings.filter((x) => x !== b);
       }
     } else {
-      ({ history, inputs } = splitFresh(messages));
+      history = splitFresh(messages).history;
+      inputs = newInputs(messages, -1); // mirror results alone must not open a new session after /agy new
     }
     if (!session) {
+      if (!inputs.length) return new Writer(stream, model).done("stop");
       session = await rt.newSession(ctx.cwd, inst);
+      generation?.throwIfAborted();
+      if (b) file.bindings = file.bindings.filter((x) => x !== b);
       b = { acpSessionId: session.id, cwd: ctx.cwd, createdAt: Date.now(), lastActive: Date.now(), produced: [] };
       file.bindings.unshift(b);
     }
     b!.lastActive = Date.now();
-    session.owner = inst;
-    inst.attach(session, file, b);
+    if (rt.sessions.get(session.id) === session) {
+      b!.cwd = session.cwd;
+      session.cleanupOwner = session.owner = inst;
+      inst.attach(session, file, b);
+    }
     if (notice) ctx.ui?.notify?.(notice, "warning");
     if (rt.versionNotice) {
       ctx.ui?.notify?.(rt.versionNotice, "warning");
@@ -217,7 +228,7 @@ async function run(registered: Instance, model: Model<any>, messages: any[], opt
     writer = new Writer(stream, model, newResponseId(session.id));
 
     let turn = session.activeTurn;
-    const blocks = inputsToBlocks(inputs, { images: rt.supportsImages, delivered: turn?.delivered, history });
+    const blocks = inputsToBlocks(inputs, { images: session.supportsImages, delivered: turn?.delivered, history });
     if (turn?.ended && blocks.length) {
       // agy finished while pi was busy and new input arrived: show what is left, then start fresh
       for (const item of turn.queue.drain()) if (item.kind === "update") appendChunk(writer, item.update);
@@ -274,8 +285,8 @@ async function applyPayloadHook(options: SimpleStreamOptions, payload: { session
 /** How a turn ended, for chat and maintenance requests alike. */
 function turnOutcome(turn: Turn, item: { result?: any; error?: Error }): { done: "stop" | "length" } | { fail: "error" | "aborted"; message: string } {
   const stop = item.result?.stopReason;
-  if (turn.cancelled || stop === "cancelled") return { fail: "aborted", message: "Cancelled" };
   if (item.error) return { fail: "error", message: item.error.message };
+  if (turn.cancelled || stop === "cancelled") return { fail: "aborted", message: "Cancelled" };
   if (stop === "refusal") return { fail: "error", message: QUOTA_MESSAGE };
   return { done: stop === "max_tokens" || stop === "max_turn_requests" ? "length" : "stop" };
 }
@@ -381,7 +392,7 @@ async function drainAborted(rt: Runtime, s: AcpSession, turn: Turn, writer: Writ
   while (!turn.closed) {
     const left = deadline - Date.now();
     const item = left > 0 ? await turn.queue.next(left) : TIMEOUT;
-    if (item === TIMEOUT) { s.broken = true; break; }
+    if (item === TIMEOUT) { rt.retire(s); break; }
     if (item.kind === "end") turn.closed = true;
   }
   turn.closed = true;
@@ -402,11 +413,15 @@ export async function compactAgy(inst: Instance, want: { model?: string; piLevel
   // the context as the next request carries it: anchors pi compacted away no longer count
   const match = matchBinding(file, ctx.sessionManager.buildSessionProjection().messages);
   if (!match) return "none";
-  const session = await rt.resumeSession(match.binding.acpSessionId, match.binding.cwd, inst);
+  const generation = inst.generation;
+  const session = await rt.resumeSession(match.binding.acpSessionId, ctx.cwd, inst);
+  generation?.throwIfAborted();
   if (!session) return "none";
   // not closed: pi is still showing that reply, and a prompt now would steer it
   if (session.activeTurn || session.command) return "busy";
-  session.owner = inst;
+  match.binding.cwd = ctx.cwd;
+  rt.store.save(file);
+  session.cleanupOwner = session.owner = inst;
   inst.attach(session, file, match.binding);
   const stop = (await rt.command(session, "/compact", want, signal))?.stopReason;
   if (stop === "end_turn") return "done";
@@ -423,7 +438,7 @@ async function runEphemeral(rt: Runtime, model: Model<any>, messages: any[], opt
     session.ephemeral = true;
     await rt.applyConfig(session, { model: model.id, piLevel: (options as any).reasoning });
     const { history, inputs } = splitFresh(messages);
-    const blocks = inputsToBlocks(inputs, { images: rt.supportsImages, history });
+    const blocks = inputsToBlocks(inputs, { images: session.supportsImages, history });
     const transcript = historyTranscript(history, REPLAY_MAX_CHARS, messages);
     // The read-only note is advisory: agy handles tool permissions in its own process.
     const prompt: AcpBlock[] = [...[transcript, READ_ONLY_NOTE].filter(Boolean).map((text) => ({ type: "text" as const, text })), ...blocks];
@@ -447,6 +462,6 @@ async function runEphemeral(rt: Runtime, model: Model<any>, messages: any[], opt
   } catch (err) {
     writer.fail("error", err instanceof Error ? err.message : String(err));
   } finally {
-    if (session) void rt.closeSession(session.id);
+    if (session) void rt.closeSession(session.id, session);
   }
 }

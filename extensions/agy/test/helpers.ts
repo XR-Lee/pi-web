@@ -41,7 +41,7 @@ export function setupEnv(name: string, config: Record<string, unknown> = {}, tim
   // The fake agy's models (test/fake-agent.ts), not real agy's seed: tests must not follow agy's model list.
   fs.writeFileSync(path.join(home, "catalog.json"), JSON.stringify(FAKE_CATALOG));
   const logFile = path.join(root, "frames.ndjson");
-  const stateFile = path.join(root, "fake-state.json");
+  const stateFile = path.join(root, "fake-state.txt");
   process.env.PI_AGY_ACP_HOME = home;
   process.env.FAKE_LOG = logFile;
   process.env.FAKE_STATE = stateFile;

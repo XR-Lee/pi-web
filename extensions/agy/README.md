@@ -24,7 +24,8 @@ pi-web 内置的 provider：通过官方 Antigravity CLI 自带的 ACP 服务端
 
 ## 用法
 
-- **权限**：共享 `agy acp` 默认加 `--dangerously-skip-permissions`，agy 可以直接执行命令和修改文件，请只在你信任的目录里使用。插件只有收到 ACP 请求才能干预：聊天权限自动确认，维护类请求或已按 Stop 的回合收到普通权限请求则拒绝；收到 `interaction_*` 提问才弹出选择框，真实 agy 不一定会上报提问。
+- **进程（0.6.1）**：每个 ACP 会话在自己的工作目录独占一个进程组。空闲 10 分钟释放，不看标签页租约；仅剩后台工作时从最后一次活动起最多保留 4 小时，收到进展后重新计时。释放不删除绑定，下次消息自动恢复。升级到此版本需要重启 pi-web。
+- **权限**：会话 `agy acp` 默认加 `--dangerously-skip-permissions`，agy 可以直接执行命令和修改文件，请只在你信任的目录里使用。插件只有收到 ACP 请求才能干预：聊天权限自动确认，维护类请求或已按 Stop 的回合收到普通权限请求则拒绝；收到 `interaction_*` 提问才弹出选择框，真实 agy 不一定会上报提问。
 - **只读只是建议**：pi-web 的只读预设、side chat、只读的子代理靠 pi 的工具清单生效，对 agy 不起作用。这些场合插件会告诉 agy“本次请求不要改文件、不要运行会改动东西的命令”，但没有强制手段。
 - **工具卡片**：`agy_bash`（命令及输出）、`agy_edit` / `agy_write`（并排 diff）、`agy_read`、`agy_tool`、`agy_todo`（计划）。这些卡片只用来展示，pi 不会把这些操作再执行一遍。
 - **运行中发消息**：在 agy 工作时发的消息会立刻转给 agy。停止按钮会向 agy 发送 `session/cancel`。
@@ -32,7 +33,7 @@ pi-web 内置的 provider：通过官方 Antigravity CLI 自带的 ACP 服务端
 - **语言**：插件自身的提示文字都是英文；agy 的回答语言跟随你提问的语言。
 - **会话**：每个 pi 会话对应一个 agy 会话，重启后自动接上。fork 出来的会话会新开一个 agy 会话，并附上之前的对话转录。这些会话也会出现在 agy CLI 的会话列表里，可以用 `agy --conversation <id>` 接着聊（`/agy status` 可以看到 id），但不要两边同时用同一个会话。
 - **压缩**：pi 的 `/compact`（和 pi-web 的压缩按钮）会先让 agy 压缩自己的上下文，再照常压缩 pi 的历史，比原来多一次请求。只想压缩 agy 那边就用 `/agy compact`，一次请求，pi 的历史不动；它开始后不能用停止按钮取消，期间再发消息会打断它。上下文占用在下一轮回复后更新。
-- **pi-web 子代理**：子代理选 antigravity 的模型时自动带上本 provider，不需要打开 `load_extensions`。agy 在父会话的目录里运行，`worktree` 隔离对它不起作用；只读的子代理对 agy 也只是建议（见上）。
+- **pi-web 子代理**：子代理选 antigravity 的模型时自动带上本 provider，不需要打开 `load_extensions`。agy 在子会话实际 cwd 中运行；采用 `worktree` 隔离时即为子代理的工作树；只读的子代理对 agy 也只是建议（见上）。
 - **让 agy 调用 pi 的子代理**（需要支持这四个工具的 pi-web v2 子代理桥）：明确要求“用 pi 的 explore agent 看一下 …”或“让 opus review …”。工具与 pi-web 原生对齐：`Agent` 发起或恢复任务，`get_subagent_result` 读取结果或查状态，`steer_subagent` 补充指令，`abort_subagent` 请求停止。agy 只在用户明确要求时委派；`Agent` 只在后台运行，报告由 pi-web 自动投递，无须等待或轮询。需要用 `get_subagent_result` 等待时默认 120 秒，上限 170 秒。从父会话卡片或右上角的 Agents 列表可进入子会话。父会话按停止不停止子代理，只暂停投递到用户下一次发消息。pi TUI 不提供。
 - **规则和约束**：插件不会把 pi 的 system prompt 发给 agy。agy 的规则写在 agy 自己的位置：项目里的 `AGENTS.md` / `GEMINI.md` / `.agents/rules/`，或者全局的 `~/.gemini/`。
 - **agy 自带的 slash 命令**：不会注册到 pi。真要用的话，在 agy 模型下直接输入 `/goal …`，会原样发给 agy。

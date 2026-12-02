@@ -126,7 +126,7 @@ export class AcpProcess {
 
   /** Synchronous best-effort kill for process 'exit' handlers. */
   killSync(): void {
-    this.signalGroup("SIGTERM");
+    this.signalGroup("SIGKILL"); // no event loop left to escalate if a descendant ignores TERM
   }
 
   private signalGroup(sig: NodeJS.Signals): void {
