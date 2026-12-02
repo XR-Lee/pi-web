@@ -22,7 +22,7 @@ import { formatDuration } from "@/lib/i18n/format";
 import { toolClockMs, type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { getToolPreview } from "@/lib/tool-preview";
-import { readAgyTodoPlan } from "@/lib/agy-todo";
+import { readAgyTodoPlan, type AgyTodoPlan } from "@/lib/agy-todo";
 import { stripAnsi } from "@/lib/ansi";
 import { formatMessageCost, getAssistantErrorMessage, getThinkingPreview, thinkingDurationSeconds, isEmptyThinkingBlock, isAssistantAborted, isAssistantTruncated, isSubagentNotificationMessage, splitThinkingPieces } from "@/lib/message-display";
 import { parseUnifiedPatch, unifiedDiffRows, type SplitDiffCell, type SplitDiffFile } from "@/lib/patch";
@@ -1442,11 +1442,8 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   const isError = result?.isError ?? false;
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
   const plan = notRun && !result ? undefined : readAgyTodoPlan(block, result);
-  const current = plan?.current?.status === "completed" ? undefined : plan?.current;
   const preview = plan
-    ? { text: t(current ? "chat.planProgressCurrent" : plan.steps.length ? "chat.planProgress" : "chat.planProgressEmpty", {
-      completed: plan.completed, total: plan.steps.length, item: current?.content ?? "",
-    }) }
+    ? { text: t("chat.planProgress", { completed: plan.completed, total: plan.steps.length }) }
     : getToolPreview(block, cwd);
   const previewPath = preview.path;
   const opensFile = presentation.as.toLowerCase() === "read" || isEditTool || isWriteToolName(block.toolName);
@@ -1526,7 +1523,8 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       </div>
 
       {/* ── Expanded: input args ── */}
-      {expanded && (isStreamingInput || !isEditTool || (!result && !notRun && !pendingDiff)) && !isApplyPatchTool && (
+      {expanded && plan && <div className="step-body"><AgyTodoChecklist plan={plan} /></div>}
+      {expanded && !plan && (isStreamingInput || !isEditTool || (!result && !notRun && !pendingDiff)) && !isApplyPatchTool && (
         writtenText === null && shellCommand === undefined && codemodeCode === undefined
           ? <ToolArguments input={task ? { [t("subagent.delegatedTask")]: task } : fieldInput} fallback={inputStr} />
           : <pre
@@ -1573,7 +1571,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {expanded && result?.nestedCalls && result.nestedCalls.calls.length > 0 && (
         <NestedCallList nested={result.nestedCalls} cwd={cwd} />
       )}
-      {expanded && result && !(isApplyPatchTool && applyPatchText !== undefined) && (
+      {expanded && result && !plan && !(isApplyPatchTool && applyPatchText !== undefined) && (
         resultDiff ? (
           <PairedDiffResult
             diff={resultDiff}
@@ -1606,6 +1604,30 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {expanded && footer}
       {expanded && <StepCollapseRail onCollapse={() => setExpanded(false)} />}
     </div>
+  );
+}
+
+/** A plan as compact step rows: a mark for each known status, one line per item. */
+export function AgyTodoChecklist({ plan }: { plan: AgyTodoPlan }) {
+  const { t } = useI18n();
+  if (!plan.steps.length) return <div className="agy-plan-empty">{t("chat.planEmpty")}</div>;
+  return (
+    <ul className="agy-plan" aria-label={t("chat.plan")}>
+      {plan.steps.map((step, index) => {
+        const isCurrent = step === plan.current && step.status !== "completed";
+        const mark = step.status === "unknown" ? null
+          : step.status === "completed" ? <polyline points="2 5.2 4.2 7.4 8 3" />
+          : <><circle cx="5" cy="5" r="3.5" />{(isCurrent || step.status === "inProgress") && <circle cx="5" cy="5" r="1.2" fill="currentColor" stroke="none" />}</>;
+        return (
+          <li key={index} title={step.content} aria-current={isCurrent ? "step" : undefined}>
+            <span role={mark ? "img" : undefined} aria-label={mark ? t(`chat.planStatus.${step.status}`) : undefined}>
+              {mark && <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{mark}</svg>}
+            </span>
+            <span>{step.content}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

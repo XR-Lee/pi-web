@@ -195,7 +195,7 @@ test("keeps in-run subagent reports in Steps before, during, and after the next 
   assert.match(resumedTools, /<section>[\s\S]*IN_RUN_REPORT[\s\S]*SAVED_CALL[\s\S]*<\/section>/);
 });
 
-test("completed and live turns prefer their own latest plan and retain command and snapshot order", () => {
+test("live turns pin their own latest plan; settled turns keep only the last update in place", () => {
   const toolBatch = (...content) => ({ role: "assistant", stopReason: "toolUse", content });
   const todo = (id, content) => ({ type: "toolCall", toolCallId: id, toolName: "agy_todo", input: { entries: [{ content, status: "in_progress" }] } });
   const command = (id) => ({ type: "toolCall", toolCallId: id, toolName: "agy_bash", input: { command: id } });
@@ -210,14 +210,14 @@ test("completed and live turns prefer their own latest plan and retain command a
     streamingParts: display.partitionAssistantMessage(liveMessage, { isStreaming: true }),
     MessageView: ({ message }) => React.createElement("p", null, Array.isArray(message.content)
       ? message.content.map((block) => block.toolCallId ?? block.text).join(" ") : message.content),
-    ProcessDetailsGroup: ({ plan, snapshots, revealSnapshotEntryId, children, toolCallCount }) => {
-      plans.push({ step: plan.current.content, revealSnapshotEntryId, toolCallCount });
-      return React.createElement("section", null, children, React.createElement("details", null, snapshots));
+    ProcessDetailsGroup: ({ plan, children, toolCallCount }) => {
+      plans.push({ step: plan?.current.content, toolCallCount });
+      return React.createElement("section", null, children);
     },
   });
-  assert.deepEqual(plans, [{ step: "Settled step", revealSnapshotEntryId: undefined, toolCallCount: 2 }, { step: "Live step", revealSnapshotEntryId: "entry-5", toolCallCount: 0 }]);
-  assert.match(html, /command-1[\s\S]*command-2[\s\S]*<details>[\s\S]*snapshot-1[\s\S]*snapshot-2[\s\S]*<\/details>[\s\S]*ANSWER/);
-  assert.match(html, /ANSWER[\s\S]*<details>[\s\S]*snapshot-3[\s\S]*snapshot-4[\s\S]*<\/details>/);
+  assert.deepEqual(plans, [{ step: undefined, toolCallCount: 2 }, { step: "Live step", toolCallCount: 0 }]);
+  assert.match(html, /<section>[\s\S]*<p>command-1<\/p>[\s\S]*<p>command-2 snapshot-2<\/p>[\s\S]*<\/section>[\s\S]*ANSWER/);
+  assert.doesNotMatch(html, /snapshot-[134]/);
 });
 
 test("live Steps confirm agy dispatch only after the matching result is acknowledged", () => {

@@ -34,7 +34,7 @@ import {
   resolveActiveLocateEntryId,
   shouldAbortLocateOnLeafChange,
 } from "@/lib/chat-outline-jump";
-import { getModelDisplayName, hasAssistantAnswer, MessageNoticeContext, MessageView } from "./MessageView";
+import { AgyTodoChecklist, getModelDisplayName, hasAssistantAnswer, MessageNoticeContext, MessageView } from "./MessageView";
 import { MarkdownBody, MarkdownSessionContext } from "./MarkdownBody";
 import { ChatInput, getUserMessageDraftImages, getUserMessageText, type ChatInputHandle } from "./ChatInput";
 import { DirectoryPicker } from "./DirectoryPicker";
@@ -745,7 +745,7 @@ type ChatGroup = MessageSlot | { kind: "live"; firstIdx: number; startedAt?: num
   kind: "process"; firstIdx: number; boundaryIdx: number; endIdx: number; finalAssistantIdx: number;
   processStartIdx: number; processRefIdx?: number; turnStartTime?: number; processDurationSeconds?: number;
   processMessages: MessageSlot[]; processToolCount: number; revealProcess: boolean; steered: boolean; isLiveTail: boolean;
-  plan?: AgyTodoPlan; planSnapshots: MessageSlot[]; revealSnapshotEntryId?: string;
+  plan?: AgyTodoPlan;
 };
 
 function latchedLiveProcessSummary(
@@ -838,8 +838,6 @@ function ProcessDetailsGroup({
   isStreaming = false,
   activityLabel = null,
   plan,
-  snapshots,
-  revealSnapshotEntryId,
   isCompacting = false,
   children,
   t,
@@ -850,8 +848,6 @@ function ProcessDetailsGroup({
   durationSeconds?: number;
   activityLabel?: string | null;
   plan?: AgyTodoPlan;
-  snapshots?: ReactNode;
-  revealSnapshotEntryId?: string;
   isCompacting?: boolean;
   startTime?: number;
   defaultExpanded?: boolean;
@@ -864,7 +860,6 @@ function ProcessDetailsGroup({
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const scrollBoxRef = useRef<HTMLDivElement>(null);
-  const snapshotsRef = useRef<HTMLDetailsElement>(null);
   const userScrolledUpRef = useRef(false);
   const userToggledRef = useRef(false);
 
@@ -874,10 +869,10 @@ function ProcessDetailsGroup({
   }, [defaultExpanded]);
 
   const isPanelOpen = expanded || reveal;
-  const hasPlan = plan !== undefined;
   const step = plan?.current;
-  const planLabel = isStreaming && !isPanelOpen && !isCompacting && plan
-    ? !step ? t("chat.planEmpty") : step.status === "unknown" ? step.content : `${t(`chat.planStatus.${step.status}`)} · ${step.content}`
+  // Same count as the settled Plan row; the checklist may scroll away, so the header keeps it open or not.
+  const planLabel = isStreaming && !isCompacting && plan
+    ? step ? `${plan.completed}/${plan.steps.length} · ${step.content}` : t("chat.planEmpty")
     : null;
   // A step is a tool call; thinking and notes are shown but not counted.
   const stepsUnit = t(toolCallCount === 1 ? "chat.step" : "chat.steps");
@@ -888,7 +883,7 @@ function ProcessDetailsGroup({
       : t("chat.workedFor", { duration: formattedDuration }))
     : (toolCallCount > 0 ? `${toolCallCount} ${stepsUnit}` : t("chat.processDetails")));
 
-  // Follow the live timeline unless a plan is pinned at the top or the user is reading.
+  // Follow the live timeline unless the user is reading; a growing plan at the top shifts it too.
   useLayoutEffect(() => {
     if (!isPanelOpen) {
       userScrolledUpRef.current = false;
@@ -897,26 +892,14 @@ function ProcessDetailsGroup({
     const box = scrollBoxRef.current;
     if (!box || userScrolledUpRef.current) return;
     if (box.scrollHeight <= box.clientHeight + 1) return;
-    box.scrollTop = hasPlan ? 0 : box.scrollHeight;
-  }, [isPanelOpen, messageCount, toolCallCount, hasPlan]);
-
-  useLayoutEffect(() => {
-    const history = snapshotsRef.current;
-    const box = scrollBoxRef.current;
-    if (!history || !box || !revealSnapshotEntryId) return;
-    history.open = true;
-    const target = history.querySelector(`[data-entry-id="${CSS.escape(revealSnapshotEntryId)}"]`);
-    if (target) {
-      userScrolledUpRef.current = true;
-      box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top;
-    }
-  }, [isPanelOpen, revealSnapshotEntryId]);
+    box.scrollTop = box.scrollHeight;
+  }, [isPanelOpen, messageCount, toolCallCount, plan?.steps.length]);
 
   const handleBoxScroll = () => {
     const box = scrollBoxRef.current;
     if (!box) return;
     const isNearBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-    userScrolledUpRef.current = hasPlan ? box.scrollTop > 0 : !isNearBottom;
+    userScrolledUpRef.current = !isNearBottom;
   };
 
   return (
@@ -1027,32 +1010,8 @@ function ProcessDetailsGroup({
             overflowAnchor: "none",
           }}
         >
-          {plan && (
-            <section aria-label={t("chat.plan")} className="mb-1 rounded-[var(--ui-radius-md)] bg-bg-subtle px-2 py-1 text-[12px] leading-[1.4] text-text [font-family:var(--font-ui)]">
-              <div>{t("chat.planTitle", { completed: plan.completed, total: plan.steps.length })}</div>
-              {plan.steps.length ? (
-                <ol className="list-decimal pl-5">
-                  {plan.steps.map((step, index) => {
-                    const completed = step.status === "completed";
-                    const isCurrent = step === plan.current && !completed;
-                    return (
-                      <li key={index} aria-current={isCurrent ? "step" : undefined} className={`whitespace-pre-wrap [overflow-wrap:anywhere]${completed ? " text-text-muted" : ""}`}>
-                        {step.content}{step.status !== "unknown" && <span className="text-text-muted"> · {t(`chat.planStatus.${step.status}`)}</span>}
-                        {isCurrent && step.status !== "inProgress" && <> · {t("chat.planCurrent")}</>}
-                      </li>
-                    );
-                  })}
-                </ol>
-              ) : <div className="text-text-muted">{t("chat.planEmpty")}</div>}
-            </section>
-          )}
+          {plan && <AgyTodoChecklist plan={plan} />}
           {children}
-          {snapshots && (
-            <details ref={snapshotsRef}>
-              <summary className="cursor-pointer text-[11px] leading-[var(--ui-row-height)] text-text-muted [font-family:var(--font-ui)]">{t("chat.planSnapshots")}</summary>
-              {snapshots}
-            </details>
-          )}
         </div>
       )}
     </div>
@@ -2038,9 +1997,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       const processEndIdx = finalAssistantIdx >= 0 ? finalAssistantIdx : endIdx - 1;
 
       const processMessages: MessageSlot[] = [];
-      const planSnapshots: MessageSlot[] = [];
       let plan: AgyTodoPlan | undefined;
-      let revealSnapshotEntryId: string | undefined;
+      let lastPlan: { at: number; idx: number; message: AssistantMessage } | undefined;
       const processEntryIds: string[] = [];
       const promotedAnswers: { idx: number; message: AssistantMessage }[] = [];
       let processToolCount = 0;
@@ -2095,17 +2053,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         );
         if (entryIds[processIdx]) processEntryIds.push(entryIds[processIdx]);
         const split = splitAgyTodo(message, persistedToolResultsMap);
+        if (split.plan) {
+          plan = split.plan;
+          lastPlan = { at: processMessages.length, idx: processIdx, message };
+        }
         if (split.timeline) {
           processMessages.push({ idx: processIdx, options: { attachRef: false, keyPrefix: "process", messageOverride: split.timeline, isProcess: true } });
         }
-        if (split.history) {
-          plan = split.plan;
-          planSnapshots.push({ idx: processIdx, options: { attachRef: false, keyPrefix: "plan-snapshot", messageOverride: split.history, isProcess: true } });
-          if (locateEntryId && entryIds[processIdx] === locateEntryId
-            && (!split.timeline || split.history.content.some((block) => block === searchBlock))) {
-            revealSnapshotEntryId = locateEntryId;
-          }
-        }
+      }
+      // A live plan is pinned atop Steps; a settled turn shows its last update as one Plan row in place.
+      if (lastPlan && !isLiveTail) {
+        const timeline = splitAgyTodo(lastPlan.message, persistedToolResultsMap, true).timeline!;
+        processMessages.splice(lastPlan.at, processMessages[lastPlan.at]?.idx === lastPlan.idx ? 1 : 0,
+          { idx: lastPlan.idx, options: { attachRef: false, keyPrefix: "process", messageOverride: timeline, isProcess: true } });
       }
       // A run cut by a steering message ends mid tool use with the steer as the next group;
       // it gets the same footer as a stopped turn instead of a bare header.
@@ -2123,11 +2083,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         ? boundary.startedAt
         : processStartTime;
       const processDurationSeconds = elapsedProcessSeconds(turnStartTime ?? processStartTime, processEndTime);
-      if (processMessages.length || planSnapshots.length || (isLiveTail && hasStreamingProcess)) {
+      if (processMessages.length || plan || (isLiveTail && hasStreamingProcess)) {
         markOutlineTarget(processEntryIds);
         groups.push({ kind: "process", firstIdx, boundaryIdx, endIdx, finalAssistantIdx, processStartIdx,
           processRefIdx, turnStartTime, processDurationSeconds, processMessages, processToolCount, revealProcess, steered, isLiveTail,
-          plan, planSnapshots, revealSnapshotEntryId });
+          plan: isLiveTail ? plan : undefined });
       }
       for (let imageIdx = firstIdx; imageIdx <= processEndIdx; imageIdx++) {
         const imageMessage = messages[imageIdx];
@@ -2652,7 +2612,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 />
               );
               const streamingTimeline = streamingPlan?.timeline && renderStreamingProcess(streamingPlan.timeline, "streaming-process-view");
-              const streamingSnapshot = streamingPlan?.history && renderStreamingProcess(streamingPlan.history, "streaming-plan-snapshot");
 
               const renderGroup = (group: ChatGroup) => {
                 if (!("kind" in group)) return renderMessage(group.idx, group.options);
@@ -2677,7 +2636,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                         defaultExpanded
                         isMobile={isMobile}
                         plan={streamingPlan?.plan}
-                        snapshots={streamingSnapshot}
                         isCompacting={isCompacting}
                         activeStepSummary={latchedLiveProcessSummary(
                           liveProcessSummary(streamingParts.processMessage, agentPhase, liveToolResultsMap, t, isCompacting),
@@ -2699,11 +2657,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 const finalAnswerMessage = completedAssistantParts[finalAssistantIdx]?.answerMessage;
                 let processToolCount = group.processToolCount;
                 const processViews = processMessages.map(({ idx, options }) => renderMessage(idx, options));
-                const snapshots = group.planSnapshots.map(({ idx, options }) => renderMessage(idx, options));
                 if (isLiveTail && streamingParts.processMessage) {
                   processToolCount += countToolCallBlocks(streamingParts.processMessage.content ?? []);
                   if (streamingTimeline) processViews.push(streamingTimeline);
-                  if (streamingSnapshot) snapshots.push(streamingSnapshot);
                 }
 
                 const hasLiveAnswer = Boolean(finalAnswerMessage || streamingParts.answerMessage);
@@ -2759,8 +2715,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                       reveal={revealProcess}
                       isMobile={isMobile}
                       plan={(isLiveTail ? streamingPlan?.plan : undefined) ?? group.plan}
-                      snapshots={snapshots.length > 0 ? snapshots : undefined}
-                      revealSnapshotEntryId={group.revealSnapshotEntryId}
                       isCompacting={isLiveTail && isCompacting}
                       activeStepSummary={activeStepSummary}
                       isStreaming={liveProcessActive}

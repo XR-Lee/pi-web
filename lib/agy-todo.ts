@@ -26,25 +26,28 @@ export function readAgyTodoPlan(block: ToolCallContent, result?: ToolResultMessa
     ?? steps.find((step) => step.status !== "completed") ?? steps.at(-1) };
 }
 
-/** Project snapshots separately without changing block identities, source messages or result payloads. */
-export function splitAgyTodo(message: AssistantMessage, results: ReadonlyMap<string, ToolResultMessage>) {
+/**
+ * Take plan updates out of the timeline without changing block identities, source messages or result payloads.
+ * `keepLast` leaves the message's last update in place (a settled turn shows it as one Plan row).
+ */
+export function splitAgyTodo(message: AssistantMessage, results: ReadonlyMap<string, ToolResultMessage>, keepLast = false) {
   let plan: AgyTodoPlan | undefined;
-  const snapshots: ToolCallContent[] = [];
-  const rest = message.content.filter((block) => {
-    if (block.type !== "toolCall" || block.toolName !== AGY_TODO_TOOL) return true;
+  const updates = new Set<AssistantMessage["content"][number]>();
+  for (const block of message.content) {
+    if (block.type !== "toolCall" || block.toolName !== AGY_TODO_TOOL) continue;
     const result = results.get(block.toolCallId);
-    if (!result && (message.stopReason === "aborted" || message.stopReason === "error")) return true;
+    if (!result && (message.stopReason === "aborted" || message.stopReason === "error")) continue;
     const next = readAgyTodoPlan(block, result);
-    if (!next) return true;
+    if (!next) continue;
     plan = next;
-    snapshots.push(block);
-    return false;
-  });
-  if (!plan) return { plan, timeline: message, history: null };
+    updates.add(block);
+  }
+  if (!plan) return { plan, timeline: message };
+  if (keepLast) updates.delete([...updates].at(-1)!);
+  const rest = message.content.filter((block) => !updates.has(block));
   return {
     plan,
     timeline: rest.length || ["error", "aborted", "length"].includes(message.stopReason ?? "")
       ? { ...message, content: rest } : null,
-    history: { ...message, content: snapshots, stopReason: "toolUse", errorMessage: undefined },
   };
 }

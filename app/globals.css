@@ -3218,6 +3218,42 @@ button.question-card-option:not(:disabled):hover {
     mask-image: linear-gradient(to right, #000 calc(100% - var(--title-fade)), transparent);
   }
 }
+/* An agy plan reads as step rows: same size and height, one line per item, status as a leading
+   mark. Done and pending items take the step label's dim tier, the current one the preview's. */
+.agy-plan {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.agy-plan li,
+.agy-plan-empty {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 3px 0;
+  color: var(--text-dim);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.agy-plan li[aria-current="step"] {
+  color: var(--text-muted);
+}
+.agy-plan li > :first-child {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: center;
+  width: 10px;
+}
+.agy-plan li > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .process-details-list [data-message-text] {
   padding: 3px 8px;
   margin: 1px -8px;

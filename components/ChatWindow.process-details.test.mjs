@@ -96,13 +96,16 @@ test("streams process blocks inside steps and answer blocks outside", () => {
   assert.doesNotMatch(source, /isStreamingProcess && streamState\.streamingMessage/);
 });
 
-test("prioritizes the latest plan per process group and discloses its original snapshots", () => {
+test("pins the latest plan only while a turn is live", () => {
   assert.match(source, /splitAgyTodo\(message, persistedToolResultsMap\)/);
   assert.match(source, /plan=\{\(isLiveTail \? streamingPlan\?\.plan : undefined\) \?\? group\.plan\}/);
-  assert.match(source, /const planLabel = isStreaming && !isPanelOpen && !isCompacting && plan/);
+  assert.match(source, /const planLabel = isStreaming && !isCompacting && plan/);
   assert.match(source, /planLabel \|\| activeStepSummary/);
   assert.match(source, /\{stepsLabel\}/);
-  assert.match(source, /<details ref=\{snapshotsRef\}>[\s\S]*?\{snapshots\}/);
+  assert.match(source, /plan: isLiveTail \? plan : undefined/);
+  assert.match(source, /splitAgyTodo\(lastPlan\.message, persistedToolResultsMap, true\)/);
+  assert.match(source, /\{plan && <AgyTodoChecklist plan=\{plan\} \/>\}/);
+  assert.doesNotMatch(source, /snapshots|planSnapshots|revealSnapshot/);
 });
 
 test("keeps completed turn projections stable while only the streaming tail changes", () => {
