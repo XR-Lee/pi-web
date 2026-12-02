@@ -1928,6 +1928,16 @@
   background: var(--bg-hover);
 }
 
+/* The provider's "all in chat" switch heads the list, its switch in the rows' column. */
+.models-row.is-bulk {
+  min-height: 32px;
+  color: var(--text-dim);
+}
+
+.models-row.is-bulk:hover {
+  background: none;
+}
+
 .models-list.is-selecting > .models-row {
   min-height: var(--ui-row-height);
   padding-block: 0;

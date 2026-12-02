@@ -133,15 +133,15 @@ export function exactRefOf(pattern: string): ExactRef | null {
 
 export function removeExactRef(
   patterns: readonly string[],
-  ref: string,
+  ref: string | readonly string[],
   matches: EnabledModelsPanelState["matches"],
 ): string[] {
-  const target = ref.trim();
+  const targets = new Set((typeof ref === "string" ? [ref] : ref).map((item) => item.trim()));
   return normalizePatterns(patterns).flatMap((pattern) => {
     const expanded = matches[pattern] ?? [];
-    if (exactRefOf(pattern) === null || !expanded.some((model) => model.ref === target)) return [pattern];
+    if (exactRefOf(pattern) === null || !expanded.some((model) => targets.has(model.ref))) return [pattern];
     // Replace only this entry, in place: a bare id may still enable other providers.
-    return expanded.filter((model) => model.ref !== target)
+    return expanded.filter((model) => !targets.has(model.ref))
       .map((model) => `${model.ref}${model.pin ? `:${model.pin}` : ""}`);
   });
 }
@@ -224,11 +224,13 @@ export function removeVisibleModel(input: {
   visible: readonly string[];
   pins: Readonly<Record<string, string>>;
   matches: EnabledModelsPanelState["matches"];
-  ref: string;
+  /** One model, or several removed in one write (a provider's "all off"). */
+  ref: string | readonly string[];
 }): string[] {
   const patterns = normalizePatterns(input.patterns);
   if (isExactList(patterns)) return removeExactRef(patterns, input.ref, input.matches);
+  const targets = new Set(typeof input.ref === "string" ? [input.ref] : input.ref);
   return input.visible
-    .filter((ref) => ref !== input.ref)
+    .filter((ref) => !targets.has(ref))
     .map((ref) => `${ref}${input.pins[ref] ? `:${input.pins[ref]}` : ""}`);
 }

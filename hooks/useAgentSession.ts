@@ -355,14 +355,15 @@ function getDefaultDisplayModel(data: ModelsResponse | undefined): SelectedModel
   return match ? { provider: match.provider, modelId: match.id } : null;
 }
 
-// The level pi resolves for a fresh session on `model`: `enabledModels` pin,
-// else settings `defaultThinkingLevel` clamped to what the model supports.
+// The level pi resolves for a fresh session on `model`: `enabledModels` pin, else the
+// model's remembered level, else settings `defaultThinkingLevel`, clamped to the model.
 function resolveDefaultThinkingLevel(data: ModelsResponse | undefined, model: SelectedModel | null): ThinkingLevelOption | null {
   if (!data || !model) return null;
   const pinned = data.thinkingLevelPins?.[`${model.provider}/${model.modelId}`];
   if (pinned) return pinned as ThinkingLevelOption;
-  if (!data.defaultThinkingLevel) return null;
-  return clampThinkingLevelTo(data.thinkingLevels?.[`${model.provider}:${model.modelId}`], data.defaultThinkingLevel) as ThinkingLevelOption;
+  const level = data.rememberedThinkingLevels?.[`${model.provider}/${model.modelId}`] ?? data.defaultThinkingLevel;
+  if (!level) return null;
+  return clampThinkingLevelTo(data.thinkingLevels?.[`${model.provider}:${model.modelId}`], level) as ThinkingLevelOption;
 }
 
 type SlashCommandsResponse = {
@@ -433,6 +434,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [modelThinkingLevelMaps, setModelThinkingLevelMaps] = useState<Record<string, Record<string, string | null>>>(() => initialModels?.thinkingLevelMaps ?? {});
   const [modelThinkingLevelPins, setModelThinkingLevelPins] = useState<Record<string, string>>(() => initialModels?.thinkingLevelPins ?? {});
   const [modelDefaultThinkingLevel, setModelDefaultThinkingLevel] = useState<string | undefined>(() => initialModels?.defaultThinkingLevel);
+  const [rememberedThinkingLevels, setRememberedThinkingLevels] = useState<Record<string, string>>(() => initialModels?.rememberedThinkingLevels ?? {});
   const [newSessionModel, setNewSessionModel] = useState<SelectedModel | null>(null);
   const [newSessionDefaultModel, setNewSessionDefaultModel] = useState<SelectedModel | null>(initialDefaultModel);
   const [toolPreset, setToolPreset] = useState<ToolPreset>(CONFIGURED_TOOL_PRESET);
@@ -2512,6 +2514,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, onSessionForked, sendAgentCommand, t]);
 
+  /** After the server saved an explicit effort: mirror it as that model's remembered level. */
+  const rememberThinkingLevel = useCallback((provider: string, modelId: string, level: ThinkingLevelOption) => {
+    setRememberedThinkingLevels((current) => ({ ...current, [`${provider}/${modelId}`]: level }));
+    invalidateModelsClientCache();
+  }, []);
+
+  // What a switch to this model applies (pi's setModel): its remembered level, else the default, clamped.
+  const thinkingLevelAfterSwitch = useCallback((provider: string, modelId: string): ThinkingLevelOption | null => {
+    const level = rememberedThinkingLevels[`${provider}/${modelId}`] ?? modelDefaultThinkingLevel;
+    return level ? clampThinkingLevelTo(modelThinkingLevels[`${provider}:${modelId}`], level) as ThinkingLevelOption : null;
+  }, [modelDefaultThinkingLevel, modelThinkingLevels, rememberedThinkingLevels]);
+
   const handleLeafChange = useCallback(async (leafId: string | null): Promise<boolean> => {
     if (endedSessionRef.current || bashRunningRef.current || agentRunningRef.current || sessionRunningRef.current || isCompacting || navigationPendingRef.current) return false;
     const sid = sessionIdRef.current;
@@ -2540,7 +2554,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleNavigate = handleLeafChange;
   handleNavigateRef.current = handleNavigate;
 
-  const handleModelChange = useCallback(async (provider: string, modelId: string) => {
+  /** `level` is an effort picked for this model in the same step; without it the model's remembered level applies. */
+  const handleModelChange = useCallback(async (provider: string, modelId: string, level?: ThinkingLevelOption) => {
     if (endedSessionRef.current) return;
     if (isNew) {
       const selectedModel = { provider, modelId };
@@ -2549,16 +2564,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setPendingModel(selectedModel);
       const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
       if (!sid) {
-        // No session yet — mirror what pi will resolve when the session is
-        // created: an explicit choice clamped to the model, else the default.
-        const override = thinkingLevelOverrideRef.current;
-        setThinkingLevel(override
-          ? clampThinkingLevelTo(modelThinkingLevels[`${provider}:${modelId}`], override) as ThinkingLevelOption
-          : resolveDefaultThinkingLevel({ models: {}, thinkingLevels: modelThinkingLevels, thinkingLevelPins: modelThinkingLevelPins, defaultThinkingLevel: modelDefaultThinkingLevel }, selectedModel));
+        // No session yet — mirror what pi will resolve when the session is created. An
+        // effort chosen for the previous model does not carry over: this one's own applies.
+        thinkingLevelOverrideRef.current = level ?? null;
+        setThinkingLevel(level ?? resolveDefaultThinkingLevel({
+          models: {},
+          thinkingLevels: modelThinkingLevels,
+          thinkingLevelPins: modelThinkingLevelPins,
+          rememberedThinkingLevels,
+          defaultThinkingLevel: modelDefaultThinkingLevel,
+        }, selectedModel));
         return;
       }
       try {
-        const result = await sendAgentCommand<{ thinkingLevel?: string }>(sid, { type: "set_model", provider, modelId });
+        const result = await sendAgentCommand<{ thinkingLevel?: string }>(sid, { type: "set_model", provider, modelId, ...(level ? { thinkingLevel: level } : {}) });
+        if (level) rememberThinkingLevel(provider, modelId, level);
         // setModel may reset the level (per-model pin or global default); keep the picker honest.
         if (result?.thinkingLevel) {
           setThinkingLevel(result.thinkingLevel as ThinkingLevelOption);
@@ -2585,7 +2605,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (selected.thinkingLevel) setThinkingLevel(selected.thinkingLevel as ThinkingLevelOption);
     };
     try {
-      const selected = await sendAgentCommand<{ provider: string; id: string; thinkingLevel?: string }>(sid, { type: "set_model", provider, modelId });
+      const selected = await sendAgentCommand<{ provider: string; id: string; thinkingLevel?: string }>(sid, { type: "set_model", provider, modelId, ...(level ? { thinkingLevel: level } : {}) });
+      if (level) rememberThinkingLevel(provider, modelId, level);
       if (!stillHere()) return;
       syncSelection(selected);
       modelSwitchPendingRef.current = false;
@@ -2611,7 +2632,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       modelSwitchPendingRef.current = false;
       if (stillHere()) setModelSwitching(false);
     }
-  }, [addNotice, currentModelOverride, isNew, loadSession, modelDefaultThinkingLevel, modelThinkingLevelPins, modelThinkingLevels, setNewSessionModel, t, sendAgentCommand]);
+  }, [addNotice, currentModelOverride, isNew, loadSession, modelDefaultThinkingLevel, modelThinkingLevelPins, modelThinkingLevels, rememberThinkingLevel, rememberedThinkingLevels, setNewSessionModel, t, sendAgentCommand]);
 
   const handleCompact = useCallback(async (options?: { customInstructions?: string; restoreCommand?: string }) => {
     const sid = sessionIdRef.current;
@@ -2671,6 +2692,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setModelThinkingLevelMaps(d.thinkingLevelMaps ?? {});
     setModelThinkingLevelPins(d.thinkingLevelPins ?? {});
     setModelDefaultThinkingLevel(d.defaultThinkingLevel);
+    setRememberedThinkingLevels(d.rememberedThinkingLevels ?? {});
     const nextModelList = d.modelList ?? [];
     setModelList(nextModelList);
     setProviderNames(d.providerNames ?? {});
@@ -2917,13 +2939,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setThinkingLevel(level);
     if (isNew && !sessionIdRef.current) thinkingLevelOverrideRef.current = level;
     const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
+    // Without a runtime the choice is a startup override; the server records it at creation.
     if (!sid) return;
     try {
       await sendAgentCommand(sid, { type: "set_thinking_level", level });
+      if (displayModel) rememberThinkingLevel(displayModel.provider, displayModel.modelId, level);
     } catch (e) {
       console.error("Failed to set thinking level:", e);
     }
-  }, [isNew, sendAgentCommand]);
+  }, [displayModel, isNew, rememberThinkingLevel, sendAgentCommand]);
 
   const handleToolPresetChange = useCallback(async (preset: ToolPreset) => {
     if (endedSessionRef.current) return;
@@ -3200,7 +3224,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   return {
     // State
     data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, liveUserEntryIds, messageKeys, historyCursor, hasEarlierMessages, streamState,
-    agentRunning, sessionEnded, directImageRunning, modelNames, modelList, allModelList, providerNames, modelError, missingCwd: promptMissingCwd ?? modelsMissingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
+    agentRunning, sessionEnded, directImageRunning, modelNames, modelList, allModelList, providerNames, modelError, missingCwd: promptMissingCwd ?? modelsMissingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, thinkingLevelAfterSwitch, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting,
     autoCompactionEnabled, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,

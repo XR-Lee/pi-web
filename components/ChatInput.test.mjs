@@ -51,7 +51,7 @@ test("the live model selector reapplies the current model without changing form 
     if (ts.isVariableDeclaration(node) && node.name.getText(source) === "choose") return node.initializer;
     return ts.forEachChild(node, findChoose);
   }
-  const script = new Script(`(${ts.transpileModule(findChoose(source).getText(source), {
+  const script = new Script(`const isValue = (o) => o.modelId === value?.modelId && o.provider === value?.provider; (${ts.transpileModule(findChoose(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText.trim().replace(/;$/, "")})(option)`);
   const calls = [];
@@ -448,8 +448,7 @@ test("groups model and effort on the dock and folds rare controls", () => {
       onSend() {},
       onAbort() {},
       isStreaming: false,
-      onThinkingLevelChange() {},
-      thinkingLevel: "high",
+      modelThinking: { levels: () => ["low", "medium", "high"], levelFor: () => "high", onChange() {} },
       onToolPresetChange() {},
       onModelChange() {},
       model: { provider: "openai", modelId: "gpt-test" },
@@ -460,7 +459,7 @@ test("groups model and effort on the dock and folds rare controls", () => {
   ));
   const attach = html.indexOf('aria-label="Attach files"');
   const model = html.indexOf(">GPT Test<");
-  const effort = html.indexOf("Change reasoning level");
+  const effort = html.indexOf('class="model-selector-trigger-level">high<');
   const context = html.indexOf("360k / 500k");
   const more = html.indexOf("More controls");
   const send = html.indexOf('aria-label="Send"');
@@ -469,26 +468,27 @@ test("groups model and effort on the dock and folds rare controls", () => {
   assert.match(html, /class="chat-input-composer"[\s\S]*class="chat-input-dock"/);
 });
 
-test("keeps effort visible but locked while streaming", () => {
+test("effort rides on the model trigger and stays available while streaming", () => {
   const source = readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8");
-  assert.match(source, /\{onThinkingLevelChange && \(/);
-  assert.doesNotMatch(source, /THINKING_LEVEL_DESC_KEYS/);
-  assert.doesNotMatch(source, /ThinkingIcon/);
-  const html = renderToStaticMarkup(React.createElement(
+  assert.doesNotMatch(source, /chat-input-thinking|THINKING_LEVEL_DESC_KEYS|ThinkingIcon/);
+  const render = (levels) => renderToStaticMarkup(React.createElement(
     I18nProvider,
     null,
     React.createElement(ChatInput, {
       onSend() {},
       onAbort() {},
       isStreaming: true,
-      onThinkingLevelChange() {},
-      thinkingLevel: "high",
+      onModelChange() {},
+      model: { provider: "openai", modelId: "gpt-test" },
+      modelList: [{ provider: "openai", id: "gpt-test", name: "GPT Test" }],
+      modelThinking: { levels: () => levels, levelFor: () => "high", onChange() {} },
       onToolPresetChange() {},
       onCompact() {},
     }),
   ));
-  assert.match(html, /aria-label="Change reasoning level"/);
-  assert.match(html, />high<\/span>/, "the toolbar shows the lowercase id (docs/ui.md)");
+  const html = render(["low", "high"]);
+  assert.match(html, /<button[^>]*role="combobox"(?![^>]*disabled)[^>]*>[\s\S]*?>GPT Test<\/span><span class="model-selector-trigger-level">high<\/span>/, "the toolbar shows the lowercase id (docs/ui.md)");
+  assert.doesNotMatch(render(["off"]), /model-selector-trigger-level/, "a model without effort levels shows its name only");
   assert.doesNotMatch(html, /Change tool preset/);
   assert.doesNotMatch(html, /Compact context/);
 });

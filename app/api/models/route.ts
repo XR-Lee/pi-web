@@ -79,9 +79,10 @@ async function loadModels(cwd: string): Promise<ModelsData> {
       thinkingLevels,
       thinkingLevelMaps,
       thinkingLevelPins,
+      rememberedThinkingLevels: settings.getAllModelThinkingLevels(),
       defaultThinkingLevel: settings.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
       ...(warnings.length > 0 ? { modelScopeWarnings: warnings } : {}),
-      // pi's `/model` "all" view, only while `enabledModels` narrows the list.
+      // Only while `enabledModels` narrows the list: a session may run a model outside it.
       ...(scope.scopedModels.length > 0 ? { allModelList: orderAllModels(available).map(entry) } : {}),
     },
     modelError,

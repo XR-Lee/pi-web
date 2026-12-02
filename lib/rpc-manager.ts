@@ -31,7 +31,7 @@ import { computeSessionStats } from "./session-stats";
 import { TimingRecorder } from "./model-timing";
 import { StreamingToolInput, type BashOutputEvent } from "./agent-event-wire";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
-import { persistExplicitStartupPreferences, type StartupSelection } from "./startup-preferences";
+import { persistExplicitStartupPreferences, rememberModelThinkingLevel, type StartupSelection } from "./startup-preferences";
 import { notifySessionComplete } from "./web-push";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
@@ -222,6 +222,9 @@ const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep"
 // Pi SDK's built-in selection when `defaultTools` is unset.
 const PI_DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"];
 const THINKING_LEVEL_NAMES = new Set<ThinkingLevel>(VALID_THINKING_LEVELS);
+// pi's DEFAULT_THINKING_LEVEL (not exported by the SDK); /api/models reports the same.
+const DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
+const isThinkingLevel = (value: unknown): value is ThinkingLevel => THINKING_LEVEL_NAMES.has(value as ThinkingLevel);
 
 // custom() keeps the historical unstyled theme so overlay dialogs stay unchanged.
 class PlainTextTheme extends Theme {
@@ -1084,6 +1087,25 @@ export class AgentSessionWrapper {
     }
   }
 
+  /**
+   * A level the user picked: applied to this session and remembered as this model's level
+   * (pi's `modelThinkingLevels`, which setModel applies on later switches). The global
+   * default is left alone, so models without a remembered level keep showing it.
+   */
+  private applyExplicitThinkingLevel(level: ThinkingLevel): void {
+    this.inner.setThinkingLevel(level);
+    const model = this.inner.model;
+    if (model && (model as { reasoning?: boolean }).reasoning) rememberModelThinkingLevel(this.inner.settingsManager, model.provider, model.id, level);
+    // setThinkingLevel clamps xhigh→high for models where supportsXhigh()===false.
+    // If the model has DeepSeek thinking compat (reasoningEffortMap maps xhigh→max),
+    // force the state back so the compat layer can use it correctly.
+    if (level === "xhigh" && (model as { compat?: { thinkingFormat?: string } } | null)?.compat?.thinkingFormat === "deepseek" && this.inner.agent?.state) {
+      this.inner.agent.state.thinkingLevel = "xhigh";
+    }
+    invalidateModelsCache();
+    invalidateSessionListCache();
+  }
+
   private isSessionRunningForReplacement(): boolean {
     return this.shellRunning
       || this.inner.isStreaming
@@ -1338,7 +1360,8 @@ export class AgentSessionWrapper {
       }
 
       case "set_model": {
-        const { provider, modelId } = command as { provider: string; modelId: string };
+        const { provider, modelId, thinkingLevel: explicitLevel } = command as { provider: string; modelId: string; thinkingLevel?: unknown };
+        if (explicitLevel !== undefined && !isThinkingLevel(explicitLevel)) throw new Error("Invalid thinking level");
         // Re-read saved definitions even for a known id; failed refreshes leave cached models usable.
         await this.inner.modelRuntime.refresh({
           allowNetwork: false,
@@ -1355,6 +1378,11 @@ export class AgentSessionWrapper {
           await this.inner.setModel(model, { persist: true });
           // A definition update is not a new choice; the SDK clamps to the updated capabilities.
           if (sameId) this.inner.setThinkingLevel(thinkingLevel);
+          // Without a remembered level or a configured default, pi would carry this session's
+          // effort over; the menu shows pi's default for such a model, so apply that.
+          else if (explicitLevel === undefined
+            && this.inner.settingsManager.getModelThinkingLevel(model.provider, model.id) === undefined
+            && this.inner.settingsManager.getDefaultThinkingLevel() === undefined) this.inner.setThinkingLevel(DEFAULT_THINKING_LEVEL);
           invalidateModelsCache();
           invalidateSessionListCache();
         } else {
@@ -1362,6 +1390,8 @@ export class AgentSessionWrapper {
           this.inner.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
           invalidateModelsCache();
         }
+        // An effort picked together with the model (the model menu's effort list).
+        if (explicitLevel !== undefined) this.applyExplicitThinkingLevel(explicitLevel);
         // Return the effective level so clients can re-sync their picker.
         return { id: model.id, provider: model.provider, thinkingLevel: this.inner.thinkingLevel };
       }
@@ -1472,18 +1502,8 @@ export class AgentSessionWrapper {
       }
 
       case "set_thinking_level": {
-        const level = command.level as string;
-        // Unlike pi's TUI (session-only unless "set as default"), pi-web remembers
-        // the last explicit effort, mirroring how the model choice is remembered.
-        this.inner.setThinkingLevel(level, { persist: true });
-        // setThinkingLevel clamps xhigh→high for models where supportsXhigh()===false.
-        // If the model has DeepSeek thinking compat (reasoningEffortMap maps xhigh→max),
-        // force the state back so the compat layer can use it correctly.
-        if (level === "xhigh" && (this.inner.model as { compat?: { thinkingFormat?: string } } | null)?.compat?.thinkingFormat === "deepseek" && this.inner.agent?.state) {
-          this.inner.agent.state.thinkingLevel = "xhigh";
-        }
-        invalidateModelsCache();
-        invalidateSessionListCache();
+        if (!isThinkingLevel(command.level)) throw new Error("Invalid thinking level");
+        this.applyExplicitThinkingLevel(command.level);
         return null;
       }
 
@@ -3300,7 +3320,8 @@ export async function startRpcSession(
             supportsThinking: inner.supportsThinking(),
           },
         );
-        if (persistedPreferences.modelDefaultChanged) invalidateModelsCache();
+        // An explicit effort changed the default and the model's remembered level too.
+        if (persistedPreferences.modelDefaultChanged || thinkingLevel) invalidateModelsCache();
       },
       onSubagentParentEvent: SUBAGENT_CONTROLLER.onParentEvent,
       beforeAgentRunComplete: (completedSessionId) => (

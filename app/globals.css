@@ -6530,7 +6530,14 @@ span.token.table {
 
 .model-selector-trigger {
   flex-shrink: 1;
-  max-width: 240px;
+  max-width: 280px;
+}
+
+/* The level stays whole; the model name gives way first. */
+.model-selector-trigger-level {
+  flex-shrink: 0;
+  color: var(--text-dim);
+  line-height: 1.4;
 }
 
 /* The dock's context ring (docs/ui.md, Composer): bare at rest. */
@@ -6849,38 +6856,27 @@ span.token.table {
   margin-top: 8px;
 }
 
-/* The model selector's In chat | All switch: stays above the scrolling list, full width. */
-.model-selector-scope {
-  flex-shrink: 0;
-  padding: 4px 4px 0;
+/* A model row's effort side: the level right after the name, then one trailing mark (a check
+   or chevron). It fills the rest of the row so a tap there opens the effort list on touch. */
+.model-selector-effort {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 16px;
+  align-self: stretch;
+  min-width: 0;
 }
 
-.model-selector-scope .settings-segmented {
-  display: grid;
-  width: 100%;
+.model-selector-effort > :last-child {
+  margin-left: auto;
 }
 
-.model-selector-scope .settings-segmented-option {
-  font-size: 12px;
+.model-selector-level {
+  color: var(--text-dim);
 }
 
-.model-selector-filter {
-  width: 100%;
-  min-width: 180px;
-  height: var(--ui-row-height);
-  padding: 0 6px;
-  border: none;
-  border-radius: var(--ui-radius-md);
-  background: var(--ui-field-bg);
-  /* The field tokens are box-shadow rings: used as a border color they drew no edge at all. */
-  box-shadow: var(--ui-field-edge);
-  outline: none;
-  color: var(--text);
-  font-family: var(--font-ui);
-  font-size: 12px;
-}
-.model-selector-filter:focus {
-  box-shadow: var(--ui-field-ring);
+.model-selector-flyout-label {
+  padding-top: 2px;
 }
 
 .menu-surface-label {
@@ -7595,7 +7591,7 @@ html[data-panel-resizing] .chat-scroll-fade { mask-image: none; }
   .chat-input .chat-input-dock .chat-input-attach::before {
     inset: 0 -0.5px -8px -15px;
   }
-  .chat-input .chat-input-thinking::before {
+  .chat-input .model-selector-trigger::before {
     inset: 0 -8px -8px -0.5px;
   }
   /* The ring and the more button get a real gap (the one layout change). */

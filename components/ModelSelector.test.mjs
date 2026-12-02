@@ -11,7 +11,7 @@ const compiled = ts.transpileModule(readFileSync(new URL("./ModelSelector.tsx", 
 }).outputText;
 
 // Small hook host: run the real component and its event handlers without a DOM dependency.
-function picker(props) {
+function picker(props, { fine = false } = {}) {
   const slots = [];
   let cursor = 0;
   const slot = (init) => {
@@ -27,16 +27,18 @@ function picker(props) {
       return [slots[index], (next) => { slots[index] = typeof next === "function" ? next(slots[index]) : next; }];
     },
     useId: () => "picker",
-    useEffect() {}, useMemo: (fn) => fn(), useCallback: (fn) => fn,
+    useEffect() {}, useLayoutEffect() {}, useMemo: (fn) => fn(), useCallback: (fn) => fn,
   };
   const loaded = { exports: {} };
-  new Function("require", "module", "exports", "window", compiled)(
+  const rect = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 26, left: 10, right: 210, width: 200 }) });
+  new Function("require", "module", "exports", "window", "document", compiled)(
     (name) => name === "react" ? hooks
-      : name === "./MenuCheck" ? { MenuCheck: () => null }
-      : name === "./SettingsUi" ? { SettingsSegmented: (segmented) => React.createElement("segmented", segmented) }
+      : name === "./MenuCheck" ? { MenuCheck: ({ checked }) => checked ? React.createElement("check") : null }
+      : name === "@/lib/thinking-levels" ? { THINKING_LEVEL_LABELS: { low: "Low", medium: "Medium", high: "High" } }
       : name === "@/hooks/useI18n" ? { useI18n: () => ({ t: (key) => key }) }
       : jsxRuntime, loaded, loaded.exports,
-    { innerHeight: 800, innerWidth: 1200 },
+    { innerHeight: 800, innerWidth: 1200, matchMedia: () => ({ matches: fine }) },
+    { getElementById: () => rect(300) },
   );
   let tree;
   let focused = "trigger";
@@ -52,59 +54,29 @@ function picker(props) {
     cursor = 0;
     tree = loaded.exports.ModelSelector(props);
     button().props.ref.current = { focus: () => { focused = "trigger"; }, getBoundingClientRect: () => ({ top: 600, bottom: 634, left: 10, right: 210, width: 200 }) };
-    const search = visit(tree, (node) => node.type === "input")[0];
-    if (search?.props.ref) search.props.ref.current = { focus: () => { focused = "search"; } };
+    const panel = visit(tree, (node) => node.props.className === "menu-surface is-scrolling")[0];
+    if (panel) panel.props.ref.current = rect(200);
   };
   const button = () => visit(tree, (node) => node.props.role === "combobox")[0];
   render();
   return {
     click: () => { button().props.onClick(); render(); },
     focused: () => focused,
-    filterKey: (key, shiftKey = false) => {
-      let prevented = false;
-      visit(tree, (node) => node.type === "input")[0].props.onKeyDown({ key, shiftKey, preventDefault() { prevented = true; } });
-      render();
-      return prevented;
-    },
-    key: (key) => { button().props.onKeyDown({ key, preventDefault() {} }); render(); },
+    key: (key) => { button().props.onKeyDown({ key, preventDefault() {}, stopPropagation() {} }); render(); },
+    find: (predicate) => visit(tree, predicate),
+    act: (fn) => { fn(); render(); },
     options: () => visit(tree, (node) => node.props.role === "option"),
     groups: () => visit(tree, (node) => node.props.className === "menu-surface-group"),
-    scope: () => visit(tree, (node) => node.type === "segmented")[0]?.props,
     label: () => button().props.children[1].props.children,
+    level: () => button().props.children[2]?.props.children,
     render,
     active: () => {
       const id = button().props["aria-activedescendant"];
       return visit(tree, (node) => node.props.id === id && node.props.role === "option")[0];
     },
-    filter: (query) => { visit(tree, node => node.type === "input")[0].props.onChange({ target: { value: query } }); render(); },
     html: () => renderToStaticMarkup(tree),
   };
 }
-
-test("keyboard users can reach scoped search and return to option navigation; pointer opening never focuses search", () => {
-  const scoped = [{ provider: "p", modelId: "one", name: "One" }];
-  const all = [...scoped, { provider: "p", modelId: "two", name: "Two" }];
-  const chosen = [];
-  const state = picker({ options: scoped, allOptions: all, value: scoped[0], onChange: (...args) => chosen.push(args) });
-  state.key("ArrowDown");
-  state.key("Tab");
-  assert.equal(state.focused(), "search");
-  assert.equal(state.scope().value, "scoped", "Tab from the trigger must not steal search focus to change scope");
-  state.filterKey("Tab");
-  assert.equal(state.scope().value, "all");
-  assert.equal(state.focused(), "search");
-  assert.equal(state.filterKey("Tab", true), false, "Shift+Tab can leave the search normally");
-  state.filter("Two");
-  state.filterKey("ArrowDown");
-  assert.equal(state.focused(), "trigger");
-  assert.equal(state.active().props.children[0].props.children, "Two");
-  state.key("Enter");
-  assert.deepEqual(chosen, [["p", "two"]]);
-
-  const touch = picker({ options: scoped, allOptions: all, onChange() {} });
-  touch.click();
-  assert.equal(touch.focused(), "trigger", "opening by mouse/touch must not summon a software keyboard");
-});
 
 test("custom definitions follow file order even in a scope; built-in models keep name order", () => {
   const options = [
@@ -119,7 +91,7 @@ test("custom definitions follow file order even in a scope; built-in models keep
   assert.equal(state.groups().length, 2, "file order must never split a provider");
 });
 
-test("provider display names label groups and match search without changing provider ids", () => {
+test("provider display names label groups without changing provider ids", () => {
   const chosen = [];
   const state = picker({
     options: [{ provider: "acme", modelId: "one", name: "One" }, { provider: "other", modelId: "two", name: "Two" }],
@@ -128,8 +100,7 @@ test("provider display names label groups and match search without changing prov
   });
   state.key("ArrowDown");
   assert.match(state.html(), /title="acme">Acme Gateway/);
-  state.filter("gateway");
-  assert.equal(state.options().length, 1);
+  assert.doesNotMatch(state.html(), /<input/, "the list is the enabledModels scope: no search, no All");
   state.key("Home");
   state.key("Enter");
   assert.deepEqual(chosen, [["acme", "one"]]);
@@ -169,32 +140,119 @@ for (const clear of [false, true]) {
   });
 }
 
-test("while the scope narrows the list, In chat | All switches by tap or Tab, and opens on All for a model outside it", () => {
-  const scoped = [{ provider: "a", modelId: "a1", name: "A1" }];
-  const all = [...scoped, { provider: "b", modelId: "b1", name: "B1" }];
-  const labels = (state) => state.options().map((option) => option.props.children[0].props.children);
 
-  const inScope = picker({ options: scoped, allOptions: all, value: scoped[0], onChange() {} });
-  inScope.key("ArrowDown");
-  assert.equal(inScope.scope().value, "scoped");
-  assert.deepEqual(labels(inScope), ["A1"]);
-  inScope.key("Tab");
-  assert.equal(inScope.focused(), "search");
-  inScope.filterKey("Tab");
-  assert.equal(inScope.scope().value, "all");
-  assert.deepEqual(labels(inScope), ["A1", "B1"]);
+const effortModels = [
+  { provider: "a", modelId: "think", name: "Alpha" },
+  { provider: "a", modelId: "other", name: "Beta" },
+  { provider: "a", modelId: "plain", name: "Gamma" },
+];
+function effortPicker(extra = {}, options) {
+  const calls = { model: [], level: [] };
+  const remembered = { "a:think": "high", "a:other": "low" };
+  const state = picker({
+    options: effortModels,
+    value: effortModels[0],
+    onChange: (...args) => calls.model.push(args),
+    thinking: {
+      levels: (option) => option.modelId === "plain" ? ["off"] : ["low", "medium", "high"],
+      levelFor: (option) => remembered[`${option.provider}:${option.modelId}`] ?? null,
+      onChange: (...args) => calls.level.push(args),
+    },
+    ...extra,
+  }, options);
+  return { state, calls };
+}
+const text = (node) => typeof node === "string" ? node : Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : "";
 
-  const chosen = [];
-  const outside = picker({ options: scoped, allOptions: all, value: all[1], onChange: (...args) => chosen.push(args) });
-  assert.equal(outside.label(), "B1", "the name comes from the full list");
-  outside.key("ArrowDown");
-  assert.equal(outside.scope().value, "all");
-  assert.equal(outside.active().props.children[0].props.children, "B1");
-  outside.scope().onChange("scoped");
-  outside.render();
-  assert.deepEqual(labels(outside), ["A1"]);
+test("one trigger names the model and its effort; each row shows the level a pick applies", () => {
+  const { state } = effortPicker();
+  assert.equal(state.level(), "high", "the toolbar shows the lowercase id (docs/ui.md)");
+  state.click();
+  const rows = state.options().map(text);
+  assert.deepEqual(rows, ["AlphaHigh", "BetaLow", "Gamma"], "menu rows use the labels; a model without levels shows none");
+  assert.equal(state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick).length, 2);
+});
 
-  const unscoped = picker({ options: all, value: all[1], onChange() {} });
-  unscoped.key("ArrowDown");
-  assert.equal(unscoped.scope(), undefined, "no switch without a scope");
+test("touch: the level side drills into the effort list; a pick switches model and effort in one step", () => {
+  const { state, calls } = effortPicker();
+  state.click();
+  const effortSide = state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick);
+  state.act(() => effortSide[1].props.onClick({ stopPropagation() {}, nativeEvent: { pointerType: "touch" } }));
+  assert.match(text(state.find((node) => node.props.className?.includes("chat-input-menu-back"))), /Beta/);
+  assert.deepEqual(state.options().map(text), ["Low", "Medium", "High"]);
+  state.act(() => state.options()[2].props.onClick());
+  assert.deepEqual(calls.level, [["a", "other", "high"]]);
+  assert.deepEqual(calls.model, [], "the model switch carries the effort; no separate model call");
+});
+
+test("re-picking the current model's current level does nothing; another level changes it", () => {
+  const { state, calls } = effortPicker();
+  state.click();
+  const first = () => state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick)[0];
+  state.act(() => first().props.onClick({ stopPropagation() {}, nativeEvent: { pointerType: "touch" } }));
+  state.act(() => state.options()[2].props.onClick());
+  assert.deepEqual(calls.level, []);
+  const again = effortPicker();
+  again.state.click();
+  again.state.act(() => again.state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick)[0].props.onClick({ stopPropagation() {}, nativeEvent: { pointerType: "touch" } }));
+  again.state.act(() => again.state.options()[0].props.onClick());
+  assert.deepEqual(again.calls.level, [["a", "think", "low"]]);
+});
+
+test("keyboard: → opens the effort list on the row's level, ↑↓ move, Enter picks, ← returns", () => {
+  const { state, calls } = effortPicker();
+  state.key("ArrowDown"); // Opens on Alpha.
+  state.key("ArrowDown"); // Beta.
+  state.key("ArrowRight");
+  assert.equal(text(state.active()), "Low", "starts on the row's level");
+  state.key("ArrowLeft");
+  assert.equal(text(state.active()), "BetaLow");
+  state.key("ArrowRight");
+  state.key("ArrowDown");
+  state.key("Enter");
+  assert.deepEqual(calls.level, [["a", "other", "medium"]]);
+});
+
+test("fine pointer: hovering a row opens its effort list beside the menu, level with the row", () => {
+  const { state, calls } = effortPicker({}, { fine: true });
+  state.click();
+  state.act(() => state.options()[1].props.onPointerEnter({ nativeEvent: { pointerType: "mouse" } }));
+  const flyout = state.find((node) => node.props["aria-label"] === "modelSelector.thinking")[0];
+  assert.ok(flyout, "flyout shown");
+  assert.equal(flyout.props.style.left, 214);
+  assert.equal(flyout.props.style.top, 278, "its first level is level with the row");
+  assert.equal(state.options().length, 6, "the model list stays while the flyout shows its levels");
+  state.act(() => state.options()[2].props.onPointerEnter({ nativeEvent: { pointerType: "mouse" } }));
+  assert.equal(state.find((node) => node.props["aria-label"] === "modelSelector.thinking").length, 0, "a row without levels closes it");
+  state.act(() => state.options()[1].props.onClick());
+  assert.deepEqual(calls.model, [["a", "other"]], "clicking the row picks the model with its own level");
+});
+
+test("a hover-opened flyout leaves the arrow keys on the models until → enters it", () => {
+  const { state } = effortPicker({}, { fine: true });
+  state.click();
+  state.act(() => state.options()[0].props.onPointerEnter({ nativeEvent: { pointerType: "mouse" } }));
+  state.key("ArrowDown");
+  assert.equal(text(state.active()), "BetaLow");
+  state.key("ArrowRight");
+  assert.equal(text(state.active()), "Low");
+});
+
+test("touchscreen laptops: a tap drills in even where a mouse is the primary pointer", () => {
+  const { state, calls } = effortPicker({}, { fine: true });
+  state.click();
+  state.act(() => state.options()[1].props.onPointerEnter({ nativeEvent: { pointerType: "touch" } }));
+  assert.equal(state.find((node) => node.props["aria-label"] === "modelSelector.thinking").length, 0, "a tap opens no flyout");
+  const effortSide = state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick)[1];
+  let passedThrough = true;
+  state.act(() => effortSide.props.onClick({ stopPropagation() { passedThrough = false; }, nativeEvent: { pointerType: "touch" } }));
+  assert.equal(passedThrough, false);
+  assert.ok(state.find((node) => node.props.className?.includes("chat-input-menu-back")).length, "drilled in");
+  const mouseClick = effortPicker({}, { fine: false });
+  mouseClick.state.click();
+  let stopped = false;
+  mouseClick.state.find((node) => node.props.className === "model-selector-effort" && node.props.onClick)[1]
+    .props.onClick({ stopPropagation() { stopped = true; }, nativeEvent: { pointerType: "mouse" } });
+  assert.equal(stopped, false, "a mouse click passes through to pick the model");
+  assert.deepEqual(calls.model, []);
 });

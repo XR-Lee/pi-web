@@ -5,7 +5,6 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { BuiltinSlashCommandResult, CompactResultInfo, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
 import type { SkillsResponse } from "@/lib/api-types";
 import type { TextContent, UserMessage } from "@/lib/types";
-import { THINKING_LEVELS as THINKING_LEVEL_VALUES, THINKING_LEVEL_LABELS } from "@/lib/thinking-levels";
 import {
   clearDraft,
   exceedsAttachedImageSendLimit,
@@ -44,7 +43,7 @@ import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { CONFIGURED_TOOL_PRESET, type ToolPreset } from "@/lib/tool-presets";
 import { formatTokensK } from "@/lib/token-display";
 import { isShiftEnterToSend } from "@/lib/shift-enter-to-send-preference";
-import { ModelSelector, type ModelSelectorOption } from "./ModelSelector";
+import { ModelSelector, type ModelSelectorOption, type ModelSelectorThinking } from "./ModelSelector";
 import { formatModelTiming, type ModelTiming } from "@/lib/model-timing";
 
 
@@ -66,7 +65,7 @@ interface Props {
   isAutoModelSelection?: boolean;
   modelNames?: Record<string, string>;
   modelList?: { id: string; name: string; provider: string; input?: string[]; modelOrder?: number }[];
-  /** Every available model while `enabledModels` narrows `modelList` (the selector's "All"). */
+  /** Every available model while `enabledModels` narrows `modelList`: covers a current model outside it. */
   allModelList?: { id: string; name: string; provider: string; input?: string[]; modelOrder?: number }[] | null;
   providerNames?: Record<string, string>;
   missingCwd?: string | null;
@@ -92,10 +91,8 @@ interface Props {
   statsOpen?: boolean;
   toolPreset?: ToolPreset;
   onToolPresetChange?: (preset: ToolPreset) => void;
-  thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-  onThinkingLevelChange?: (level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") => void;
-  availableThinkingLevels?: string[] | null;
-  thinkingLevelMap?: Record<string, string | null> | null;
+  /** Thinking effort, chosen in the model menu. */
+  modelThinking?: ModelSelectorThinking;
   retryInfo?: { attempt: number; maxAttempts: number; errorMessage?: string } | null;
   queuedMessages?: QueuedMessages | null;
   extensionUiOpen?: boolean;
@@ -715,7 +712,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   isEditing = false, onSend, onOpenImageGeneration, onAbort, onSteer, onFollowUp, isStreaming, disabled = false, model, isAutoModelSelection, modelNames, modelList, allModelList, providerNames, modelError, missingCwd, onForkMissingCwd, modelScopeWarnings, onModelChange, modelSwitching,
   onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, onToolPresetChange,
   contextUsage, cacheHitRate, sessionCost, modelTiming, onOpenSessionStats, statsOpen,
-  thinkingLevel, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap,
+  modelThinking,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue, extensionUiOpen = false, attention,
   slashCommands, slashCommandsLoading, onLoadSlashCommands, onLoadArgumentCompletions,
   onBuiltinCommand,
@@ -743,7 +740,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
   const [controlsView, setControlsView] = useState<"root" | "tools" | "compact">("root");
-  const [thinkingDropdownOpen, setThinkingDropdownOpen] = useState(false);
   const [imageMenuOpen, setImageMenuOpen] = useState(false);
   const [attachView, setAttachView] = useState<"root" | "snippets">("root");
   const snippetGroups = groupNotesByTag((useNotes() ?? []).filter((note) => note.kind === "phrase"));
@@ -797,7 +793,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // The near-full reminder above the composer, dismissed per session until it drops below the line.
   const [contextTrayDismissed, setContextTrayDismissed] = useState(false);
-  const thinkingDropdownRef = useRef<HTMLDivElement>(null);
   const imageMenuRef = useRef<HTMLDivElement>(null);
   const controlsMenuRef = useRef<HTMLDivElement>(null);
   const sendMenuRef = useRef<HTMLDivElement>(null);
@@ -1755,13 +1750,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         return;
       }
 
-      if (e.key === "Escape" && (imageMenuOpen || controlsMenuOpen || thinkingDropdownOpen || sendMenuOpen)) {
+      if (e.key === "Escape" && (imageMenuOpen || controlsMenuOpen || sendMenuOpen)) {
         e.preventDefault();
         setImageMenuOpen(false);
         setControlsMenuOpen(false);
         setSendMenuOpen(false);
         setControlsView("root");
-        setThinkingDropdownOpen(false);
         return;
       }
 
@@ -1785,7 +1779,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         }
       }
     },
-    [isMobile, isStreaming, canQueueStreamingMessage, onSteer, onFollowUp, onAbort, imageMenuOpen, controlsMenuOpen, sendMenuOpen, thinkingDropdownOpen, showSlashMenu, slashItemCount, argumentItems, displayedSlashCommands, slashActiveIndex, applySlashCommand, applySlashSuggestion, closeArgumentMenu, sendQueued, handleSend, showAtMenu, atQuery, atMatches, atActiveIndex, applyAtCompletion, showHistoryMenu, inputHistory, historyActiveIndex, applyHistoryInput, dismissHistoryMenu, value]
+    [isMobile, isStreaming, canQueueStreamingMessage, onSteer, onFollowUp, onAbort, imageMenuOpen, controlsMenuOpen, sendMenuOpen, showSlashMenu, slashItemCount, argumentItems, displayedSlashCommands, slashActiveIndex, applySlashCommand, applySlashSuggestion, closeArgumentMenu, sendQueued, handleSend, showAtMenu, atQuery, atMatches, atActiveIndex, applyAtCompletion, showHistoryMenu, inputHistory, historyActiveIndex, applyHistoryInput, dismissHistoryMenu, value]
   );
 
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1947,7 +1941,11 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       name,
     }));
   })();
-  const allModelOptions = allModelList?.map((m): ModelSelectorOption => ({ provider: m.provider, modelId: m.id, name: m.name, modelOrder: m.modelOrder }));
+  // A session may run a model outside `enabledModels`: list it so the menu shows the choice.
+  const outsideModel = model && !modelOptions.some((m) => m.provider === model.provider && m.modelId === model.modelId)
+    ? allModelList?.find((m) => m.provider === model.provider && m.id === model.modelId)
+    : undefined;
+  if (outsideModel) modelOptions.push({ provider: outsideModel.provider, modelId: outsideModel.id, name: outsideModel.name, modelOrder: outsideModel.modelOrder });
 
   const compactSavedTokens = compactResult
     ? Math.max(0, compactResult.tokensBefore - compactResult.estimatedTokensAfter)
@@ -1955,12 +1953,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const compactResultText = compactResult
     ? `${compactResult.reason && compactResult.reason !== "manual" ? `${compactResult.reason[0].toUpperCase()}${compactResult.reason.slice(1)} ` : t("chat.compacted")} ${formatTokenCount(compactResult.tokensBefore)} -> ${formatTokenCount(compactResult.estimatedTokensAfter)} tokens (${t("chat.tokensSaved", { saved: formatTokenCount(compactSavedTokens) })})`
     : null;
-  const thinkingDisplayLabel = (() => {
-    // Unknown until models/session state load; never guess a level. The toolbar shows the
-    // lowercase id (docs/ui.md); the menu lists the labels.
-    if (!thinkingLevel) return "…";
-    return thinkingLevel;
-  })();
   const rawToolPresetLabel = (Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? CONFIGURED_TOOL_PRESET))?.[0] ?? "configured") as ToolPresetLabel;
   const toolPresetLabel = t(TOOL_PRESET_NAME_KEYS[rawToolPresetLabel]);
   const toolPresetOffDefault = rawToolPresetLabel !== "configured";
@@ -1970,9 +1962,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   useEffect(() => {
     const handler = (e: Event) => {
       const target = e.target as Node;
-      if (thinkingDropdownRef.current && !thinkingDropdownRef.current.contains(target)) {
-        setThinkingDropdownOpen(false);
-      }
       if (imageMenuRef.current && !imageMenuRef.current.contains(target)) {
         setImageMenuOpen(false);
       }
@@ -2067,7 +2056,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     setImageMenuOpen(false);
     setControlsMenuOpen(false);
     setControlsView("root");
-    setThinkingDropdownOpen(false);
     setSendMenuOpen(false);
     textareaRef.current?.focus();
   };
@@ -2190,7 +2178,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       setSendMenuOpen(false);
       return;
     }
-    setThinkingDropdownOpen(false);
     setControlsView("root");
     setImageMenuOpen(false);
     setControlsMenuOpen(false);
@@ -2885,7 +2872,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                   onClick={() => {
                     if (hasAttachMenu) {
                       setControlsMenuOpen(false);
-                      setThinkingDropdownOpen(false);
                       setAttachView("root");
                       setImageMenuOpen((prev) => !prev);
                     } else {
@@ -2954,7 +2940,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               {(modelOptions.length > 0 || model || modelError) && onModelChange && (
                 <ModelSelector
                   options={modelOptions}
-                  allOptions={allModelOptions}
+                  thinking={modelThinking}
                   providerNames={providerNames}
                   value={model}
                   onChange={onModelChange}
@@ -2963,51 +2949,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                   busy={modelSwitching}
                   isAutoSelection={isAutoModelSelection}
                 />
-              )}
-              {onThinkingLevelChange && (
-                <div ref={thinkingDropdownRef} className="chat-input-popover-anchor">
-                  <button
-                    type="button"
-                    className="composer-btn chat-input-thinking"
-                    onClick={() => {
-                      setControlsMenuOpen(false);
-                      setImageMenuOpen(false);
-                      setThinkingDropdownOpen((v) => !v);
-                    }}
-                    title={t("chat.changeReasoning", { level: thinkingDisplayLabel })}
-                    aria-label={t("chat.changeReasoningLabel")}
-                    aria-haspopup="menu"
-                    aria-expanded={thinkingDropdownOpen}
-                  >
-                    {/* Same line box as the model name beside it, so both labels rasterize on the same baseline. */}
-                    <span style={{ lineHeight: 1.4 }}>{thinkingDisplayLabel}</span>
-                  </button>
-                  {thinkingDropdownOpen && (
-                    <div role="menu" className="chat-input-menu menu-surface" style={{ left: 0 }} onKeyDown={closeMenuOnEscape}>
-                      {THINKING_LEVEL_VALUES.filter((lvl) => !availableThinkingLevels || availableThinkingLevels.includes(lvl)).map((lvl) => {
-                        const isActive = thinkingLevel === lvl;
-                        const mappedVal = thinkingLevelMap?.[lvl];
-                        return (
-                          <button
-                            key={lvl}
-                            type="button"
-                            role="menuitemradio"
-                            // Custom provider value, shown on hover only.
-                            title={mappedVal != null && mappedVal !== lvl ? mappedVal : undefined}
-                            aria-checked={isActive}
-                            onClick={() => {
-                              setThinkingDropdownOpen(false);
-                              if (!isActive) onThinkingLevelChange(lvl);
-                            }}
-                          >
-                            <span>{THINKING_LEVEL_LABELS[lvl]}</span>
-                            <MenuCheck checked={isActive} />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
               )}
               <div className="chat-input-dock-spacer" />
               {renderContextUsageWidget()}
@@ -3022,7 +2963,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                     title={toolPresetOffDefault && onToolPresetChange ? `${t("chat.changeToolPreset")}: ${toolPresetLabel}` : t("chat.moreControls")}
                     onClick={() => {
                       setImageMenuOpen(false);
-                      setThinkingDropdownOpen(false);
                       setControlsView("root");
                       setControlsMenuOpen((open) => !open);
                     }}

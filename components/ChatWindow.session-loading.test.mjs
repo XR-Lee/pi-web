@@ -9,11 +9,9 @@ test("withholds model, effort, and context controls while an existing session is
   assert.match(source, /model=\{isSessionLoading \? null : displayModelValue\}/);
   assert.match(source, /isStreaming=\{sessionBusy \|\| isQueuedSubagent\}/);
   assert.match(source, /onModelChange=\{isSessionLoading \|\| isQueuedSubagent \? undefined : handleModelChange\}/);
-  assert.match(source, /thinkingLevel=\{isSessionLoading \? undefined : thinkingLevel \?\? undefined\}/);
-  assert.match(
-    source,
-    /onThinkingLevelChange=\{isSessionLoading \|\| isQueuedSubagent \? undefined : \(session \|\| isNew \? handleThinkingLevelChange : undefined\)\}/,
-  );
+  // Effort rides on the model menu: same gates (loading, queued subagent, no session).
+  assert.match(source, /const thinkingEditable = \(isNew \|\| !loading\) && !\(session\?\.relation\?\.kind === "subagent" && session\.relation\.status === "queued"\) && Boolean\(session \|\| isNew\);/);
+  assert.match(source, /modelThinking=\{modelThinking\}/);
   assert.match(source, /contextUsage=\{isSessionLoading \? null : contextUsage\}/);
 });
 

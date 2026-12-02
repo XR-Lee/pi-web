@@ -21,6 +21,18 @@ export interface EffectiveStartupPreferences {
 }
 
 /**
+ * Remember `level` as this model's effort (pi's `modelThinkingLevels`, applied by setModel).
+ * Every runtime has its own SettingsManager; pi's setter marks the whole map modified, so a
+ * session with an older map would drop entries other sessions wrote. Marking only this key
+ * first makes the locked write merge it into the file's current map.
+ */
+export function rememberModelThinkingLevel(settingsManager: SettingsManager, provider: string, modelId: string, level: ThinkingLevel): void {
+  // shortcut: markModified is private in the SDK; lib/pi-sdk-compatibility.test.mjs fails if it goes away.
+  (settingsManager as unknown as { markModified(field: string, nestedKey: string): void }).markModified("modelThinkingLevels", `${provider}/${modelId}`);
+  settingsManager.setModelThinkingLevel(provider, modelId, level);
+}
+
+/**
  * Persist explicit browser selections without re-running AgentSession setters.
  *
  * The session constructor already records the effective model and thinking
@@ -51,11 +63,10 @@ export async function persistExplicitStartupPreferences(
     modelDefaultChanged = true;
   }
 
-  if (
-    explicit.thinkingLevel
-    && (effective.supportsThinking || effective.thinkingLevel !== "off")
-  ) {
-    settingsManager.setDefaultThinkingLevel(effective.thinkingLevel);
+  // An explicit effort belongs to the model it was chosen for (the browser drops it when the
+  // model changes); the global default stays as configured.
+  if (explicit.thinkingLevel && effective.model && effective.supportsThinking) {
+    rememberModelThinkingLevel(settingsManager, effective.model.provider, effective.model.modelId, effective.thinkingLevel);
   }
 
   await settingsManager.flush();

@@ -110,15 +110,20 @@ test("long table cells wrap without fixed layout; long dialog titles shrink/scro
 });
 
 test("reasoning control stays enabled during streaming", async () => {
-  const html = render(ChatInput, { onSend() {}, onAbort() {}, isStreaming: true, thinkingLevel: "low", onThinkingLevelChange() {} });
-  const button = html.match(/<button[^>]*aria-label="Change reasoning level"[^>]*>/)?.[0];
+  const html = render(ChatInput, {
+    onSend() {}, onAbort() {}, isStreaming: true, onModelChange() {},
+    model: { provider: "p", modelId: "m" }, modelList: [{ provider: "p", id: "m", name: "M" }],
+    modelThinking: { levels: () => ["low", "high"], levelFor: () => "low", onChange() {} },
+  });
+  const button = html.match(/<button[^>]*role="combobox"[^>]*>/)?.[0];
   assert.ok(button, html);
   assert.doesNotMatch(button, /disabled/);
-  assert.doesNotMatch(inputSource, /if \(!isStreaming\) return;\s*setThinkingDropdownOpen\(false\)/);
   const server = await readFile(new URL("../lib/rpc-manager.ts", import.meta.url), "utf8");
   const path = server.slice(server.indexOf('case "set_thinking_level":'), server.indexOf('case "compact":'));
-  assert.match(path, /this.inner.setThinkingLevel\(level, \{ persist: true \}\)/);
-  assert.doesNotMatch(path, /isStreaming|isRunning|Cannot/);
+  assert.match(path, /this\.applyExplicitThinkingLevel\(command\.level\)/);
+  const apply = server.slice(server.indexOf("private applyExplicitThinkingLevel"), server.indexOf("private isSessionRunningForReplacement"));
+  assert.match(apply, /this\.inner\.setThinkingLevel\(level\);/);
+  assert.doesNotMatch(path + apply, /isStreaming|isRunning|Cannot/);
 });
 
 test("mentions are native undoable range edits, with a working fallback and quoted cursor", () => {

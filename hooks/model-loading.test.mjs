@@ -57,7 +57,7 @@ function setup(fetchImpl) {
   };
   defaultModelResolverScript.runInNewContext(context);
   defaultThinkingResolverScript.runInNewContext(context);
-  for (const name of ["ModelsMissingCwd", "ModelError", "ModelNames", "ModelScopeWarnings", "ModelThinkingLevels", "ModelThinkingLevelMaps", "ModelThinkingLevelPins", "ModelDefaultThinkingLevel", "ModelList", "ProviderNames", "AllModelList", "NewSessionDefaultModel", "NewSessionModel", "PendingModel", "ThinkingLevel"]) {
+  for (const name of ["ModelsMissingCwd", "ModelError", "ModelNames", "ModelScopeWarnings", "ModelThinkingLevels", "ModelThinkingLevelMaps", "ModelThinkingLevelPins", "ModelDefaultThinkingLevel", "RememberedThinkingLevels", "ModelList", "ProviderNames", "AllModelList", "NewSessionDefaultModel", "NewSessionModel", "PendingModel", "ThinkingLevel"]) {
     context[`set${name}`] = (value) => writes.push([name, value]);
   }
   context.loadModels = loadScript.runInNewContext(context);
@@ -115,7 +115,7 @@ test("non-empty project model scopes reset unavailable overrides; empty/failed l
   for (const [modelList, reset, allModelList] of [
     [[{ provider: "new", id: "shared-id" }], true], // Same id, different provider is unavailable.
     [[{ provider: "old", id: "shared-id" }], false],
-    // Outside the enabledModels scope but available: picked under All, it stays.
+    // Outside the enabledModels scope but available (e.g. the saved default): it stays.
     [[{ provider: "new", id: "shared-id" }], false, [{ provider: "new", id: "shared-id" }, { provider: "old", id: "shared-id" }]],
     [[], false],
     [undefined, false],

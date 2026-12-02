@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
+import { THINKING_LEVEL_LABELS } from "@/lib/thinking-levels";
 import { MenuCheck } from "./MenuCheck";
-import { SettingsSegmented } from "./SettingsUi";
 
 export interface ModelSelectorOption {
   provider: string;
@@ -12,15 +12,24 @@ export interface ModelSelectorOption {
   modelOrder?: number;
 }
 
+/** Thinking effort per row: a submenu beside each model that supports more than one level. */
+export interface ModelSelectorThinking {
+  levels: (option: ModelSelectorOption) => readonly string[] | null | undefined;
+  /** What the row shows and what picking it applies: the current level for the selected model. */
+  levelFor: (option: ModelSelectorOption) => string | null | undefined;
+  /** The provider's own value for a level, shown on hover. */
+  mappedValue?: (option: ModelSelectorOption, level: string) => string | null | undefined;
+  onChange: (provider: string, modelId: string, level: string) => void;
+}
+
 interface ModelSelectorProps {
   options: ModelSelectorOption[];
-  /** Every available model while `options` is the `enabledModels` scope: adds pi's `/model` Scoped | All switch. */
-  allOptions?: ModelSelectorOption[];
   providerNames?: Record<string, string>;
   value?: { provider: string; modelId: string } | null;
   onChange: (provider: string, modelId: string) => void;
   onReselect?: (provider: string, modelId: string) => void;
   onClear?: () => void;
+  thinking?: ModelSelectorThinking;
   emptyLabel?: string;
   selectedLabel?: string;
   disabled?: boolean;
@@ -32,6 +41,10 @@ interface ModelSelectorProps {
 }
 
 const MODEL_OPTION_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+// Room the effort flyout needs beside the list before it flips to the other side.
+const FLYOUT_SPACE = 150;
+// Height of the flyout's "Thinking" caption (.menu-surface-label plus its top padding).
+const FLYOUT_CAPTION = 18;
 
 function compareModelOptions(a: ModelSelectorOption, b: ModelSelectorOption): number {
   return MODEL_OPTION_COLLATOR.compare(a.provider, b.provider)
@@ -40,19 +53,35 @@ function compareModelOptions(a: ModelSelectorOption, b: ModelSelectorOption): nu
     || MODEL_OPTION_COLLATOR.compare(a.modelId, b.modelId);
 }
 
-export function filterModelOptions(options: ModelSelectorOption[], query: string, providerNames: Record<string, string> = {}): ModelSelectorOption[] {
-  const search = query.trim().toLocaleLowerCase();
-  return search ? options.filter((option) => `${option.name} ${option.provider}/${option.modelId} ${providerNames[option.provider] ?? ""}`.toLocaleLowerCase().includes(search)) : options;
+function levelLabel(level: string): string {
+  return THINKING_LEVEL_LABELS[level as keyof typeof THINKING_LEVEL_LABELS] ?? level;
 }
+
+/** For the keyboard, which has no pointer of its own: a flyout where a mouse is the primary pointer. */
+function hasFinePointer(): boolean {
+  return window.matchMedia?.("(hover: hover) and (pointer: fine)").matches ?? true;
+}
+
+/** A mouse hovers and clicks rows; a finger or pen taps (touchscreen laptops have both). */
+function isMouse(event: { nativeEvent: Event }): boolean {
+  const type = (event.nativeEvent as PointerEvent).pointerType;
+  return type ? type === "mouse" : hasFinePointer();
+}
+
+type Rect = { top: number; right: number; bottom: number; left: number; width: number };
+const rectOf = (element: Element | null | undefined): Rect | null => {
+  const rect = element?.getBoundingClientRect();
+  return rect ? { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, width: rect.width } : null;
+};
 
 export function ModelSelector({
   options,
-  allOptions,
   providerNames = {},
   value,
   onChange,
   onReselect,
   onClear,
+  thinking,
   emptyLabel,
   selectedLabel,
   disabled = false,
@@ -65,20 +94,18 @@ export function ModelSelector({
   const { t } = useI18n();
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const flyoutRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [anchorRect, setAnchorRect] = useState<{ top: number; right: number; bottom: number; left: number; width: number } | null>(null);
-  // null until switched: the menu opens on the scope, as pi's /model, unless the current model lies outside it.
-  const [scopeChoice, setScopeChoice] = useState<boolean | null>(null);
+  const [anchorRect, setAnchorRect] = useState<Rect | null>(null);
+  // The row whose effort list is open, beside the menu (`flyout`) or in its place.
+  const [effort, setEffort] = useState<{ index: number; flyout: Rect | null; panel: Rect | null } | null>(null);
+  const [effortActive, setEffortActive] = useState(-1);
   const locked = disabled || busy;
   const isValue = (option: ModelSelectorOption) => option.modelId === value?.modelId && option.provider === value?.provider;
-  const showAll = Boolean(allOptions) && (scopeChoice ?? Boolean(value && !options.some(isValue)));
-  const listed = showAll && allOptions ? allOptions : options;
-  const sortedOptions = useMemo(() => filterModelOptions([...listed].sort(compareModelOptions), query, providerNames), [listed, query, providerNames]);
+  const sortedOptions = useMemo(() => [...options].sort(compareModelOptions), [options]);
   const modelsByProvider: { provider: string; options: ModelSelectorOption[] }[] = [];
 
   for (const option of sortedOptions) {
@@ -87,37 +114,62 @@ export function ModelSelector({
     else modelsByProvider.push({ provider: option.provider, options: [option] });
   }
 
-  const currentName = selectedLabel ?? (value
-    ? (options.find(isValue) ?? allOptions?.find(isValue))?.name ?? value.modelId
+  const valueOption = value ? options.find(isValue) ?? { ...value, name: value.modelId } : null;
+  const currentName = selectedLabel ?? (valueOption
+    ? valueOption.name
     : emptyLabel ?? (sortedOptions.length > 0 ? t("modelSelector.select") : t("modelSelector.none")));
+  const effortLevels = (option: ModelSelectorOption | null | undefined) => {
+    const levels = option && thinking?.levels(option);
+    return levels && levels.length > 1 ? levels : null;
+  };
+  const shownLevel = (option: ModelSelectorOption | null | undefined) => (effortLevels(option) && thinking?.levelFor(option!)) || null;
+  const currentLevel = selectedLabel ? null : shownLevel(valueOption);
   const selectableOptions = useMemo<(ModelSelectorOption | null)[]>(
     () => (onClear ? [null, ...sortedOptions] : sortedOptions),
     [onClear, sortedOptions],
   );
   const optionIndices = new Map(selectableOptions.map((option, index) => [option, index]));
-  const selectedIndex = selectableOptions.findIndex((option) => option !== null
-    ? option.modelId === value?.modelId && option.provider === value?.provider
-    : !value);
+  const selectedIndex = selectableOptions.findIndex((option) => option !== null ? isValue(option) : !value);
   const activeOptionIndex = activeIndex >= 0 && selectableOptions.length
     ? Math.min(activeIndex, selectableOptions.length - 1)
     : -1;
-  const activeOptionId = activeOptionIndex >= 0 ? `${listboxId}-option-${activeOptionIndex}` : undefined;
-
-  const switchScope = (all: boolean) => {
-    setScopeChoice(all);
-    setActiveIndex(-1);
-  };
+  const effortOption = effort ? selectableOptions[effort.index] ?? null : null;
+  const openLevels = effortLevels(effortOption);
+  const effortOpen = Boolean(effortOption && openLevels);
+  const activeOptionId = effortOpen && effortActive >= 0
+    ? `${listboxId}-level-${effortActive}`
+    : activeOptionIndex >= 0 ? `${listboxId}-option-${activeOptionIndex}` : undefined;
 
   const updateAnchor = useCallback(() => {
-    const rect = buttonRef.current?.getBoundingClientRect();
-    if (rect) setAnchorRect({ top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, width: rect.width });
+    const rect = rectOf(buttonRef.current);
+    if (rect) setAnchorRect(rect);
   }, []);
+
+  /** Beside the menu (`flyout`) for a mouse, in its place for touch. */
+  const openEffort = (index: number, keyboard: boolean, beside: boolean) => {
+    const option = selectableOptions[index];
+    const levels = effortLevels(option);
+    if (!option || !levels) {
+      setEffort(null);
+      return;
+    }
+    const flyout = beside ? rectOf(document.getElementById(`${listboxId}-option-${index}`)) : null;
+    setEffort((current) => current?.index === index && Boolean(current.flyout) === Boolean(flyout) ? current : { index, flyout, panel: rectOf(panelRef.current) });
+    setEffortActive(keyboard ? Math.max(0, levels.indexOf(thinking?.levelFor(option) ?? "")) : -1);
+  };
+
+  const closeEffort = () => {
+    setEffort(null);
+    setEffortActive(-1);
+  };
 
   useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
+      const target = event.target as Node;
       if (
-        rootRef.current && !rootRef.current.contains(event.target as Node)
-        && panelRef.current && !panelRef.current.contains(event.target as Node)
+        rootRef.current && !rootRef.current.contains(target)
+        && panelRef.current && !panelRef.current.contains(target)
+        && !flyoutRef.current?.contains(target)
       ) {
         setOpen(false);
       }
@@ -150,8 +202,8 @@ export function ModelSelector({
   useEffect(() => {
     if (open) return;
     setActiveIndex(-1);
-    setScopeChoice(null);
-    setQuery("");
+    setEffort(null);
+    setEffortActive(-1);
   }, [open]);
 
   // Opening reveals the current model; afterwards only the keyboard's row is followed, so
@@ -166,10 +218,37 @@ export function ModelSelector({
   }, [open, activeOptionId]);
 
   const choose = (option: ModelSelectorOption) => {
-    const active = option.modelId === value?.modelId && option.provider === value?.provider;
     setOpen(false);
-    if (!active || isAutoSelection) onChange(option.provider, option.modelId);
+    if (!isValue(option) || isAutoSelection) onChange(option.provider, option.modelId);
     else onReselect?.(option.provider, option.modelId);
+  };
+
+  const chooseLevel = (option: ModelSelectorOption, level: string) => {
+    setOpen(false);
+    if (!isValue(option) || isAutoSelection || level !== thinking?.levelFor(option)) thinking?.onChange(option.provider, option.modelId, level);
+  };
+
+  const effortList = (option: ModelSelectorOption, levels: readonly string[]) => {
+    const selected = thinking?.levelFor(option);
+    return levels.map((level, index) => {
+      const mapped = thinking?.mappedValue?.(option, level);
+      return (
+        <button
+          key={level}
+          id={`${listboxId}-level-${index}`}
+          type="button"
+          role="option"
+          aria-selected={level === selected}
+          data-active={effortActive === index || undefined}
+          title={mapped != null && mapped !== level ? mapped : undefined}
+          onMouseEnter={() => setEffortActive(index)}
+          onClick={() => chooseLevel(option, level)}
+        >
+          <span>{levelLabel(level)}</span>
+          <MenuCheck checked={level === selected} />
+        </button>
+      );
+    });
   };
 
   return (
@@ -200,6 +279,27 @@ export function ModelSelector({
         aria-activedescendant={open ? activeOptionId : undefined}
         aria-expanded={open}
         onKeyDown={(event) => {
+          // A flyout opened by hover leaves the keys on the models until → or the pointer enters it.
+          if (open && effortOpen && effortOption && openLevels && (effortActive >= 0 || !effort?.flyout)) {
+            // The effort list owns the keys until Escape or ← returns to the models.
+            const key = event.key;
+            if (key === "Escape" || key === "ArrowLeft") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeEffort();
+            } else if (key === "ArrowDown" || key === "ArrowUp") {
+              event.preventDefault();
+              const direction = key === "ArrowDown" ? 1 : -1;
+              setEffortActive((index) => index < 0 ? 0 : (index + direction + openLevels.length) % openLevels.length);
+            } else if (key === "Home" || key === "End") {
+              event.preventDefault();
+              setEffortActive(key === "Home" ? 0 : openLevels.length - 1);
+            } else if ((key === "Enter" || key === " ") && effortActive >= 0) {
+              event.preventDefault();
+              chooseLevel(effortOption, openLevels[effortActive]);
+            }
+            return;
+          }
           if (event.key === "Escape" && open) {
             event.preventDefault();
             setOpen(false);
@@ -214,6 +314,7 @@ export function ModelSelector({
               return;
             }
             const direction = event.key === "ArrowDown" ? 1 : -1;
+            setEffort(null);
             setActiveIndex((index) => {
               if (!selectableOptions.length) return 0;
               if (index < 0) return selectedIndex >= 0 ? selectedIndex : (direction > 0 ? 0 : selectableOptions.length - 1);
@@ -221,15 +322,13 @@ export function ModelSelector({
             });
             return;
           }
-          // Reach search from keyboard navigation without focusing it on pointer/touch opening.
-          if (open && event.key === "Tab" && !event.shiftKey) {
-            event.preventDefault();
-            searchRef.current?.focus();
-            return;
-          }
           if (!open || !selectableOptions.length) return;
-          if (event.key === "Home" || event.key === "End") {
+          if (event.key === "ArrowRight" && activeOptionIndex >= 0 && effortLevels(selectableOptions[activeOptionIndex])) {
             event.preventDefault();
+            openEffort(activeOptionIndex, true, hasFinePointer());
+          } else if (event.key === "Home" || event.key === "End") {
+            event.preventDefault();
+            setEffort(null);
             setActiveIndex(event.key === "Home" ? 0 : selectableOptions.length - 1);
           } else if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
@@ -258,6 +357,8 @@ export function ModelSelector({
           </svg>
         ) : null}
         <span className={variant === "field" ? "select-trigger-label" : undefined} style={variant === "field" ? undefined : { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.4 }}>{currentName}</span>
+        {/* The toolbar names state with lowercase ids (docs/ui.md); the menu uses the labels. */}
+        {currentLevel && <span className="model-selector-trigger-level">{currentLevel}</span>}
         {variant === "field" && (
           <svg className="select-trigger-chevron" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="m6 9 6 6 6-6" />
@@ -277,104 +378,146 @@ export function ModelSelector({
           : { top: anchorRect.bottom + 6 };
         // Size to the longest name on every screen; a full-width sheet made short names float.
         const left = Math.max(8, anchorRect.left);
-        const horizontalPosition: CSSProperties = { left, width: "max-content", minWidth: anchorRect.width, maxWidth: viewportWidth - left - 8 };
+        const drilled = effortOpen && !effort?.flyout;
+        // The effort list keeps the model list's width, so the menu does not jump.
+        const minWidth = Math.max(anchorRect.width, drilled ? effort?.panel?.width ?? 0 : 0);
+        const horizontalPosition: CSSProperties = { left, width: "max-content", minWidth, maxWidth: viewportWidth - left - 8 };
+
+        // Beside the menu, level with its row; flipped left or upward when the viewport ends.
+        let flyoutStyle: CSSProperties | null = null;
+        if (effortOpen && effort?.flyout && effort.panel) {
+          const row = effort.flyout;
+          const side: CSSProperties = effort.panel.right + 4 + FLYOUT_SPACE <= viewportWidth - 8
+            ? { left: effort.panel.right + 4 }
+            : { right: viewportWidth - effort.panel.left + 4 };
+          // The first level sits level with the row: up by the padding and the caption.
+          const top = row.top - 4 - FLYOUT_CAPTION;
+          const height = FLYOUT_CAPTION + 8 + openLevels!.length * 26;
+          const vertical: CSSProperties = top + height > viewportHeight - 8
+            ? { bottom: viewportHeight - row.bottom - 4 }
+            : { top };
+          flyoutStyle = { position: "fixed", ...side, ...vertical, zIndex: 501, minWidth: 140 };
+        }
 
         return (
-          <div
-            ref={panelRef}
-            className="menu-surface is-scrolling"
-            onMouseLeave={() => setActiveIndex(-1)}
-            style={{
-              position: "fixed",
-              ...verticalPosition,
-              ...horizontalPosition,
-              zIndex: 500,
-              display: "flex",
-              flexDirection: "column",
-              maxHeight,
-              overflow: "hidden",
-            }}
-          >
-            <div className="model-selector-scope">
-              <input
-                ref={searchRef}
-                className="model-selector-filter"
-                value={query}
-                placeholder={t("models.pickFilterPlaceholder")}
-                aria-label={t("models.pickFilter")}
-                onChange={(event) => { setQuery(event.target.value); setActiveIndex(-1); }}
-                onKeyDown={(event) => {
-                  if (allOptions && event.key === "Tab" && !event.shiftKey) {
-                    event.preventDefault();
-                    switchScope(!showAll);
-                    return;
-                  }
-                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                    event.preventDefault();
-                    setActiveIndex(event.key === "ArrowDown" ? 0 : selectableOptions.length - 1);
-                    buttonRef.current?.focus();
-                  }
-                }}
-              />
+          <>
+            <div
+              ref={panelRef}
+              className="menu-surface is-scrolling"
+              onMouseLeave={() => { if (!effortOpen) setActiveIndex(-1); }}
+              style={{
+                position: "fixed",
+                ...verticalPosition,
+                ...horizontalPosition,
+                zIndex: 500,
+                display: "flex",
+                flexDirection: "column",
+                maxHeight,
+                overflow: "hidden",
+              }}
+            >
+              <div
+                id={listboxId}
+                role="listbox"
+                aria-label={drilled ? effortOption!.name : ariaLabel}
+                aria-activedescendant={activeOptionId}
+                className="menu-surface-scroll"
+                // The flyout is pinned to its row; a scrolled list would leave it behind.
+                onScroll={() => { if (effort?.flyout) closeEffort(); }}
+              >
+                {drilled ? (
+                  <>
+                    <button type="button" className="menu-surface-item chat-input-menu-back" onClick={closeEffort}>
+                      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M6 2.5 3.5 5 6 7.5" />
+                      </svg>
+                      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{effortOption!.name}</span>
+                    </button>
+                    <div role="separator" className="menu-surface-divider" />
+                    {effortList(effortOption!, openLevels!)}
+                  </>
+                ) : (
+                  <>
+                    {onClear && (
+                      <div className="menu-surface-group is-lead">
+                        <ModelOptionButton
+                          id={`${listboxId}-option-0`}
+                          active={!value}
+                          highlighted={activeOptionIndex === 0}
+                          label={emptyLabel ?? t("i18n.default")}
+                          onActive={() => { setActiveIndex(0); setEffort(null); }}
+                          onClick={() => {
+                            setOpen(false);
+                            onClear();
+                          }}
+                        />
+                      </div>
+                    )}
+                    {modelsByProvider.length === 0 ? (
+                      <div style={{ padding: "7px 8px", color: "var(--text-dim)", fontSize: 12, whiteSpace: "nowrap" }}>
+                        {t("modelSelector.noneAvailable")}
+                      </div>
+                    ) : modelsByProvider.map((group) => (
+                      <div key={group.provider} className="menu-surface-group">
+                        <div className="menu-surface-label" title={group.provider}>{providerNames[group.provider] ?? group.provider}</div>
+                        {group.options.map((option) => {
+                          const index = optionIndices.get(option)!;
+                          const level = shownLevel(option);
+                          return (
+                            <ModelOptionButton
+                              key={`${option.provider}:${option.modelId}`}
+                              id={`${listboxId}-option-${index}`}
+                              active={isValue(option)}
+                              highlighted={activeOptionIndex === index || effort?.index === index}
+                              label={option.name}
+                              level={level ? levelLabel(level) : undefined}
+                              hasEffort={Boolean(effortLevels(option))}
+                              onActive={(mouse) => {
+                                setActiveIndex(index);
+                                if (mouse) openEffort(index, false, true);
+                              }}
+                              onEffort={() => openEffort(index, false, false)}
+                              onClick={() => choose(option)}
+                            />
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
             </div>
-            {allOptions && (
-              <div className="model-selector-scope">
-                <SettingsSegmented
-                  label={t("modelSelector.scope")}
-                  options={[
-                    { value: "scoped", label: t("modelSelector.scoped"), title: t("modelSelector.scopedTitle") },
-                    { value: "all", label: t("modelSelector.all"), title: t("modelSelector.allTitle") },
-                  ]}
-                  value={showAll ? "all" : "scoped"}
-                  onChange={(next) => switchScope(next === "all")}
-                />
+            {flyoutStyle && (
+              <div
+                ref={flyoutRef}
+                role="listbox"
+                aria-label={t("modelSelector.thinking")}
+                className="menu-surface"
+                style={flyoutStyle}
+                onMouseLeave={() => setEffortActive(-1)}
+              >
+                <div className="menu-surface-label model-selector-flyout-label">{t("modelSelector.thinking")}</div>
+                {effortList(effortOption!, openLevels!)}
               </div>
             )}
-            <div id={listboxId} role="listbox" aria-label={ariaLabel} aria-activedescendant={activeOptionId} className="menu-surface-scroll">
-              {onClear && (
-                <div className="menu-surface-group is-lead">
-                  <ModelOptionButton
-                    id={`${listboxId}-option-0`}
-                    active={!value}
-                    highlighted={activeOptionIndex === 0}
-                    label={emptyLabel ?? t("i18n.default")}
-                    onActive={() => setActiveIndex(0)}
-                    onClick={() => {
-                      setOpen(false);
-                      onClear();
-                    }}
-                  />
-                </div>
-              )}
-              {modelsByProvider.length === 0 ? (
-                <div style={{ padding: "7px 8px", color: "var(--text-dim)", fontSize: 12, whiteSpace: "nowrap" }}>
-                  {t("modelSelector.noneAvailable")}
-                </div>
-              ) : modelsByProvider.map((group) => (
-                <div key={group.provider} className="menu-surface-group">
-                  <div className="menu-surface-label" title={group.provider}>{providerNames[group.provider] ?? group.provider}</div>
-                  {group.options.map((option) => (
-                    <ModelOptionButton
-                      key={`${option.provider}:${option.modelId}`}
-                      id={`${listboxId}-option-${optionIndices.get(option)}`}
-                      active={option.modelId === value?.modelId && option.provider === value?.provider}
-                      highlighted={activeOptionIndex === optionIndices.get(option)}
-                      label={option.name}
-                      onActive={() => setActiveIndex(optionIndices.get(option)!)}
-                      onClick={() => choose(option)}
-                    />
-                  ))}
-                </div>
-              ))}
-            </div>
-          </div>
+          </>
         );
       })()}
     </div>
   );
 }
 
-function ModelOptionButton({ id, active, highlighted, label, onActive, onClick }: { id: string; active: boolean; highlighted: boolean; label: string; onActive?: () => void; onClick: () => void }) {
+function ModelOptionButton({ id, active, highlighted, label, level, hasEffort = false, onActive, onEffort, onClick }: {
+  id: string;
+  active: boolean;
+  highlighted: boolean;
+  label: string;
+  level?: string;
+  hasEffort?: boolean;
+  onActive?: (mouse: boolean) => void;
+  onEffort?: () => void;
+  onClick: () => void;
+}) {
   return (
     <button
       id={id}
@@ -383,10 +526,22 @@ function ModelOptionButton({ id, active, highlighted, label, onActive, onClick }
       aria-selected={active}
       data-active={highlighted || undefined}
       onClick={onClick}
-      onMouseEnter={onActive}
+      onPointerEnter={(event) => onActive?.(isMouse(event))}
     >
       <span title={label} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
-      <MenuCheck checked={active} />
+      {hasEffort ? (
+        // Touch has no hover: the level side opens the effort list, the name picks the model.
+        // A mouse click passes through, so the whole row picks.
+        <span className="model-selector-effort" onClick={(event) => { if (isMouse(event)) return; event.stopPropagation(); onEffort?.(); }}>
+          {level && <span className="model-selector-level">{level}</span>}
+          {/* One trailing mark: the check on the current model, a chevron on the others. */}
+          {active ? <MenuCheck checked /> : (
+            <svg className="chat-input-menu-chevron" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 2.5 6.5 5 4 7.5" />
+            </svg>
+          )}
+        </span>
+      ) : <MenuCheck checked={active} />}
     </button>
   );
 }

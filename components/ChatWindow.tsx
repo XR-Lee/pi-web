@@ -9,6 +9,8 @@ import type { AttachedImage, Base64ImageAttachment } from "@/lib/image-attachmen
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, BlockingExtensionUiRequest, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, UserMessage } from "@/lib/types";
 import { normalizeCustomPanelLines, stripAnsi } from "@/lib/ansi";
+import type { ThinkingLevel } from "@/lib/thinking-level";
+import type { ModelSelectorThinking } from "./ModelSelector";
 import { splitNoticeLinks, splitNoticeText } from "@/lib/notice-text";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { isImeComposing } from "@/lib/ime";
@@ -1082,7 +1084,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
 
   const {
     data, loading, error, messages, activeToolResults, toolClocks, entryIds, liveUserEntryIds, messageKeys, historyCursor, hasEarlierMessages, streamState,
-    agentRunning, sessionEnded, directImageRunning, bashRunning, pendingBash, modelNames, modelList, allModelList, providerNames, modelError, missingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
+    agentRunning, sessionEnded, directImageRunning, bashRunning, pendingBash, modelNames, modelList, allModelList, providerNames, modelError, missingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, thinkingLevelAfterSwitch, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages,
@@ -2169,13 +2171,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     }
   }, [isFocusedPane, sessionBusy, showScrollBottom, scrollToBottom]);
 
-  const availableThinkingLevels = displayModelValue
-    ? (modelThinkingLevels[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
-    : null;
-
-  const currentThinkingLevelMap = displayModelValue
-    ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
-    : null;
+  // Same gates as the composer's model change (isSessionLoading, isQueuedSubagent below).
+  const thinkingEditable = (isNew || !loading) && !(session?.relation?.kind === "subagent" && session.relation.status === "queued") && Boolean(session || isNew);
+  const modelThinking = useMemo<ModelSelectorThinking | undefined>(() => thinkingEditable ? {
+    levels: (option) => modelThinkingLevels[`${option.provider}:${option.modelId}`],
+    levelFor: (option) => option.provider === displayModelValue?.provider && option.modelId === displayModelValue.modelId
+      ? thinkingLevel
+      : thinkingLevelAfterSwitch(option.provider, option.modelId),
+    mappedValue: (option, level) => modelThinkingLevelMaps[`${option.provider}:${option.modelId}`]?.[level],
+    onChange: (provider, modelId, level) => {
+      if (provider === displayModelValue?.provider && modelId === displayModelValue.modelId) void handleThinkingLevelChange(level as ThinkingLevel);
+      else void handleModelChange(provider, modelId, level as ThinkingLevel);
+    },
+  } : undefined, [thinkingEditable, modelThinkingLevels, modelThinkingLevelMaps, displayModelValue, thinkingLevel, thinkingLevelAfterSwitch, handleThinkingLevelChange, handleModelChange]);
 
   const handleChatSend = useCallback(async (message: string, images?: AttachedImage[]) => {
     keepTabOpen();
@@ -2331,10 +2339,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       statsOpen={sessionStatsOpen}
       toolPreset={toolPreset}
       onToolPresetChange={!isQueuedSubagent && (session || isNew) ? handleToolPresetChange : undefined}
-      thinkingLevel={isSessionLoading ? undefined : thinkingLevel ?? undefined}
-      onThinkingLevelChange={isSessionLoading || isQueuedSubagent ? undefined : (session || isNew ? handleThinkingLevelChange : undefined)}
-      availableThinkingLevels={availableThinkingLevels}
-      thinkingLevelMap={currentThinkingLevelMap}
+      modelThinking={modelThinking}
       retryInfo={retryInfo}
       queuedMessages={queuedMessages}
       inputHistory={inputHistory}

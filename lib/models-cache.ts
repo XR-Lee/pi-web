@@ -7,12 +7,14 @@ export interface ModelsData {
   thinkingLevelMaps: Record<string, Record<string, string | null>>;
   /** `provider/modelId` → thinking level pinned by an `enabledModels` `:level` suffix. */
   thinkingLevelPins: Record<string, string>;
+  /** `provider/modelId` → the last effort chosen for it (pi's `modelThinkingLevels`), applied on a model switch. */
+  rememberedThinkingLevels?: Record<string, string>;
   /** settings.json `defaultThinkingLevel` (pi's default when unset). */
   defaultThinkingLevel: string;
   modelError?: string;
   /** Warnings from resolving the `enabledModels` scope (e.g. a pattern matched nothing). */
   modelScopeWarnings?: string[];
-  /** Every available model, in pi's `/model` "all" order; set only while `enabledModels` narrows `modelList`. */
+  /** Every available model; set only while `enabledModels` narrows `modelList` (metadata for a current model outside it). */
   allModelList?: ModelsData["modelList"];
 }
 

@@ -14,6 +14,7 @@ export type ModelsResponse = {
   thinkingLevels?: Record<string, string[]>;
   thinkingLevelMaps?: Record<string, Record<string, string | null>>;
   thinkingLevelPins?: Record<string, string>;
+  rememberedThinkingLevels?: Record<string, string>;
   defaultThinkingLevel?: string;
   modelError?: string;
   modelScopeWarnings?: string[];

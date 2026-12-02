@@ -547,7 +547,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
    * One model leaves chat. A glob can only say "not this one" by writing out
    * the models it currently covers, so that case reports what it did.
    */
-  const removeFromChat = useCallback(async (ref: string) => {
+  const removeFromChat = useCallback(async (ref: string | readonly string[]) => {
     const materializes = Boolean(scopeDoc) && !isExactList(scopeDoc?.patterns ?? []);
     const saved = await saveScope((current) => removeVisibleModel({
       patterns: current.patterns,
@@ -727,6 +727,29 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
           }}
         />
       </span>
+    );
+  };
+
+  /** One switch for a provider's models: on adds every usable one, off removes them in one write. */
+  const providerChatSwitch = (refs: string[]) => {
+    if (!cwd || !scopeDoc || refs.length < 2) return null;
+    const allInChat = refs.every((ref) => listedRefs.has(ref));
+    return (
+      <div className="models-row is-bulk">
+        <span className="models-row-main">{t("models.showAllInChat")}</span>
+        <span className="models-row-switch">
+          <ConfigSwitch
+            checked={allInChat}
+            disabled={scopeDoc.readOnly}
+            loading={scopeSaving}
+            label={t("models.showAllInChat")}
+            onChange={(next) => {
+              if (next) void saveScope((current) => refs.reduce((list, ref) => appendExactRef(list, ref), current.patterns));
+              else void removeFromChat(refs.filter((ref) => listedRefs.has(ref)));
+            }}
+          />
+        </span>
+      </div>
     );
   };
 
@@ -946,6 +969,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onModelsCh
             <p className="models-empty">{row.id === LLAMA_CPP_PROVIDER_ID && row.apiKey?.configured ? t("models.llamaEmptyCatalog") : json ? t("models.noDefinitions") : t("models.connectToSeeModels")}</p>
           ) : (
             <div className={`models-list${selection ? " is-selecting" : ""}`}>
+              {!selection && providerChatSwitch(modelRows.filter((model) => model.id && model.usable).map((model) => modelPickerRef(row.id, model.id)))}
               {modelRows.map((model) => {
                 const ref = modelPickerRef(row.id, model.id);
                 const index = model.ref.kind === "definition" ? model.ref.index : -1;
