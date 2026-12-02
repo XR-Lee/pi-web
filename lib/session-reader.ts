@@ -1012,9 +1012,9 @@ function entryToUiMessage(
       if (!options.deferThinking) return message;
       return {
         ...message,
-        content: message.content.map((block) => (
+        content: message.content.map((block, sourceIndex) => (
           block.type === "thinking" && block.thinking.trim() !== ""
-            ? { ...block, thinking: getThinkingPreview(block.thinking), deferred: true }
+            ? { ...block, thinking: getThinkingPreview(block.thinking), deferred: true, sourceIndex }
             : block
         )),
       };

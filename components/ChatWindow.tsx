@@ -1255,10 +1255,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   // that window toward older in-memory groups or fetches the next server page.
   const [unmountedNewerCount, setUnmountedNewerCount] = useState(0);
   const [mountLimit, setMountLimit] = useState(MOUNTED_GROUP_LIMIT);
+  // Bumped when an older page settles, so the sentinel observer re-reads a sentinel still in view.
+  const [sentinelCheck, setSentinelCheck] = useState(0);
   const sentinelRef = useRef<HTMLButtonElement>(null);
   const newerSentinelRef = useRef<HTMLDivElement>(null);
   const mountedRangeRef = useRef({ startIndex: 0, endIndex: 0, totalCount: 0 });
-  const pendingWindowAnchorRef = useRef<{ anchorEntryId: string; anchorOffset: number } | null>(null);
+  // The element itself: a process row and its answer are sibling rows with one entry id.
+  const pendingWindowAnchorRef = useRef<{ element: HTMLElement; anchorOffset: number } | null>(null);
   const messageContentRef = useRef<HTMLDivElement | null>(null);
   const prevScrollDistanceRef = useRef<number | null>(null);
   const readingAnchorRef = useRef<ChatReadingAnchor | null>(null);
@@ -1544,15 +1547,20 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       const content = messageContentRef.current;
       if (content && container) {
         const viewportTop = container.getBoundingClientRect().top;
-        const candidates = Array.from(content.children).flatMap((element, idx) => {
-          if (!(element instanceof HTMLElement)) return [];
-          const id = element.dataset.entryId || element.dataset.slotIndex || `slot-${idx}`;
-          const rect = element.getBoundingClientRect();
-          return [{ entryId: id, top: rect.top, bottom: rect.bottom }];
-        });
-        pendingWindowAnchorRef.current = findChatScrollAnchor(candidates, viewportTop);
+        // The last row starting at or above the viewport top (else the first), as findChatScrollAnchor picks.
+        // Never the sentinel itself: it stays on top after the shift, so its observer never fires again.
+        let anchor: { element: HTMLElement; top: number } | null = null;
+        for (const element of content.children) {
+          if (!(element instanceof HTMLElement) || element === sentinelRef.current) continue;
+          const top = element.getBoundingClientRect().top;
+          if (anchor && top > viewportTop) break;
+          anchor = { element, top };
+        }
+        pendingWindowAnchorRef.current = anchor && { element: anchor.element, anchorOffset: anchor.top - viewportTop };
       }
-      setUnmountedNewerCount((current) => current + MOUNT_WINDOW_SHIFT);
+      // Shift by what is left in memory: an over-shift would take effect at the next prepend and jump.
+      const { startIndex, endIndex, totalCount } = mountedRangeRef.current;
+      setUnmountedNewerCount(totalCount - endIndex + Math.min(MOUNT_WINDOW_SHIFT, startIndex));
       setMountLimit(MOUNTED_GROUP_LIMIT);
       return;
     }
@@ -1567,8 +1575,14 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     if (container) {
       prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
     }
-    void loadContext(sid, activeLeafId, oldestId).finally(() => {
+    void loadContext(sid, activeLeafId, oldestId).then((context) => {
       loadingOlderRef.current = false;
+      if (context) setSentinelCheck((count) => count + 1);
+      // A failed page leaves the sentinel for a click retry; a stale offset must not move a later message.
+      else prevScrollDistanceRef.current = null;
+    }, () => {
+      loadingOlderRef.current = false;
+      prevScrollDistanceRef.current = null;
     });
   }, [historyCursor, hasEarlierMessages, session, activeLeafId, isOlderPageRequested, loadContext, sessionIdRef, scrollContainerRef]);
 
@@ -1586,7 +1600,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [triggerLoadEarlier, scrollContainerRef]);
+    // An observer reports transitions only; observe() also reports the current state. Re-observe after each
+    // window shift and loaded page, or a sentinel that never left the view stops loading (a failed page does
+    // not re-observe, so it cannot retry in a loop).
+  }, [triggerLoadEarlier, scrollContainerRef, unmountedNewerCount, sentinelCheck]);
 
   useEffect(() => {
     const sentinel = newerSentinelRef.current;
@@ -1605,16 +1622,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
 
   useLayoutEffect(() => {
     const anchor = pendingWindowAnchorRef.current;
-    const content = messageContentRef.current;
-    if (!anchor || !content) return;
-    const element = Array.from(content.children).find((candidate, idx) => {
-      if (!(candidate instanceof HTMLElement)) return false;
-      const id = candidate.dataset.entryId || candidate.dataset.slotIndex || `slot-${idx}`;
-      return id === anchor.anchorEntryId;
-    });
-    if (element instanceof HTMLElement) {
-      scrollToMessage(element, anchor.anchorOffset);
-    }
+    if (!anchor) return;
+    if (anchor.element.isConnected) scrollToMessage(anchor.element, anchor.anchorOffset);
     pendingWindowAnchorRef.current = null;
   }, [unmountedNewerCount, scrollToMessage]);
 

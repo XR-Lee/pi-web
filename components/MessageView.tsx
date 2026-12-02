@@ -1283,7 +1283,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({ block, duration, star
     let cancelled = false;
     setLoading(true);
     setError(null);
-    loadThinkingContent(sessionId, entryId, blockIndex)
+    loadThinkingContent(sessionId, entryId, block.sourceIndex ?? blockIndex)
       .then((value) => {
         if (!cancelled) {
           setContent(value);
@@ -1299,7 +1299,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({ block, duration, star
     return () => {
       cancelled = true;
     };
-  }, [expanded, block.deferred, content, sessionId, entryId, blockIndex]);
+  }, [expanded, block.deferred, block.sourceIndex, content, sessionId, entryId, blockIndex]);
 
   return (
     <div data-step-card="">

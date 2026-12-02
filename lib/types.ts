@@ -39,6 +39,8 @@ export interface ThinkingContent {
   thinking: string;
   /** Historical content is a short preview; full reasoning is loaded on demand. */
   deferred?: boolean;
+  /** Index of a deferred block in its entry's persisted content: display drops empty blocks and reindexes. */
+  sourceIndex?: number;
   /** Client-only. From thinking_start. Not persisted. */
   startedAt?: number;
   /** Client-only. From thinking_end or message_end. Not persisted. */

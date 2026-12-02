@@ -29,6 +29,8 @@ const BRANCH = "e2e-branch-session";
 const RICH = "e2e-rich-session";
 const COMPACTED = "e2e-compacted-session";
 const MARKDOWN_LAYOUT = "e2e-markdown-layout-session";
+// Default window and older pages are 200 entries (see the /context route).
+const PAGE = 200;
 const text = (i) => `E2E message ${String(i).padStart(4, "0")}`;
 const ids = (start, end) => Array.from({ length: end - start }, (_, i) => `e${start + i}`);
 
@@ -101,12 +103,13 @@ try {
     message("prompt", null, "user", "Read later Markdown blocks"),
     message("answer", "prompt", "assistant", [{ type: "text", text: markdownLayoutFixture }]),
   ]);
-  // The default 50-entry page starts at compaction, with its user prompt outside it.
+  // The default page starts at compaction, with its user prompt outside it; a later prompt gives the outline two rows.
   const compactedEntries = [
-    message("user", null, "user", "E2E prompt outside the compacted page"),
-    { type: "compaction", id: "compact", parentId: "user", timestamp, summary: "E2E compaction anchor", firstKeptEntryId: "user", tokensBefore: 100 },
+    message("compacted-user", null, "user", "E2E prompt outside the compacted page"),
+    { type: "compaction", id: "compact", parentId: "compacted-user", timestamp, summary: "E2E compaction anchor", firstKeptEntryId: "compacted-user", tokensBefore: 100 },
   ];
-  for (let i = 0; i < 24; i++) {
+  const steps = (PAGE - 4) / 2;
+  for (let i = 0; i < steps; i++) {
     compactedEntries.push(message(`call${i}`, compactedEntries.at(-1).id, "assistant", [
       { type: "toolCall", id: `t${i}`, name: "bash", arguments: { command: `echo step${i}` } },
     ]));
@@ -114,11 +117,13 @@ try {
     Object.assign(result.message, { toolCallId: `t${i}`, toolName: "bash", isError: false });
     compactedEntries.push(result);
   }
-  compactedEntries.push(message("answer", "result23", "assistant", [{ type: "text", text:
+  compactedEntries.push(message("answer", `result${steps - 1}`, "assistant", [{ type: "text", text:
     "E2E compacted answer paragraph.\n\n".repeat(20)
     + "## E2E compacted heading\n\n"
     + "E2E compacted answer paragraph.\n\n".repeat(20),
   }]));
+  compactedEntries.push(message("later", "answer", "user", "E2E later prompt"));
+  compactedEntries.push(message("later-answer", "later", "assistant", [{ type: "text", text: "E2E later answer" }]));
   writeSession(COMPACTED, compactedEntries);
 
   const probe = createServer();
@@ -176,8 +181,8 @@ try {
   console.log("PASS: served HTML needs only the first source chunk, Source loads the remainder");
 
   const detail = await api(`/api/sessions/${LONG}?deferThinking=1&deferMedia=1`);
-  assert.deepEqual(detail.context.entryIds, ids(4950, 5000));
-  assert.equal(detail.context.messages.length, 50);
+  assert.deepEqual(detail.context.entryIds, ids(5000 - PAGE, 5000));
+  assert.equal(detail.context.messages.length, PAGE);
   assert.equal(detail.context.hasMore, true);
   assert.ok(JSON.stringify(detail).length < 100_000, "Detail transferred unbounded history");
   // An explicit tail is still honored exactly.
@@ -187,8 +192,8 @@ try {
   // The default window is wider: the enclosing open parses the whole file either
   // way, so a 50-entry default only bought extra paging round trips.
   const defaultTail = await api(`/api/sessions/${LONG}/context`);
-  assert.equal(defaultTail.tail, 200);
-  assert.equal(defaultTail.context.messages.length, 200);
+  assert.equal(defaultTail.tail, PAGE);
+  assert.equal(defaultTail.context.messages.length, PAGE);
   const selectedBranch = await api(`/api/sessions/${BRANCH}/context?leafId=old`);
   assert.deepEqual(selectedBranch.context.entryIds, ["root", "old"]);
   const rootPage = await api(`/api/sessions/${BRANCH}/context?before=old&tail=1`);
@@ -201,11 +206,19 @@ try {
   await api("/api/files/..%2F..%2Fetc%2Fpasswd?type=read", 403);
   const compacted = await api(`/api/sessions/${COMPACTED}`);
   assert.equal(compacted.context.entryIds[0], "compact");
-  assert.equal(compacted.context.messages.some((entry) => entry.role === "user"), false);
+  assert.equal(compacted.context.entryIds.includes("compacted-user"), false);
   console.log("PASS: bounded history, branch context, pagination root, and API errors");
 
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
     context = await browser.newContext({ viewport, locale: "en-US" });
+    await context.addInitScript(() => {
+      // The fixtures have no model: a finished run's silent auto-name would answer 500.
+      localStorage.setItem("pi-auto-session-title", "false");
+      // next dev's corner badge covers the phone composer's Send button.
+      document.addEventListener("DOMContentLoaded", () => {
+        document.head.append(Object.assign(document.createElement("style"), { textContent: "nextjs-portal { display: none !important; }" }));
+      });
+    });
     await context.tracing.start({ screenshots: true, snapshots: true });
     page = await context.newPage();
     page.setDefaultTimeout(30_000);
@@ -226,41 +239,46 @@ try {
     assert.ok(latestUser, "Latest user message must be mounted before pagination");
     const sentinel = page.getByText("Scroll up to load earlier messages", { exact: true });
     await sentinel.waitFor({ state: "attached" });
-    assert.equal(await page.getByText(text(4949), { exact: true }).count(), 0);
+    assert.equal(await page.getByText(text(5000 - PAGE - 1), { exact: true }).count(), 0);
 
-    // Exercise the real IntersectionObserver and prepend path, twice.
+    // Exercise the real IntersectionObserver, the 50-group mount window and the prepend path, twice.
+    // Scrolling up first slides the window over loaded groups; it fetches once none are left.
+    const scrollUpUntil = async (done, message) => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        await sentinel.evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
+        const result = await Promise.race([done(), delay(250).then(() => null)]);
+        if (result) return result;
+      }
+      assert.fail(message);
+    };
     for (let turn = 0; turn < 2; turn++) {
       const responsePromise = page.waitForResponse((response) =>
         new URL(response.url()).pathname === `/api/sessions/${LONG}/context`);
-      await sentinel.evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
-      const response = await responsePromise;
+      const response = await scrollUpUntil(() => responsePromise, "Scrolling up must eventually fetch an older page");
       const older = (await response.json()).context;
       const firstMessage = older.messages[0]?.content;
       assert.equal(typeof firstMessage, "string", "Older page must contain user messages");
-      await page.getByText(firstMessage, { exact: true }).waitFor({ state: "attached" });
-      await page.getByText(text(4999), { exact: true }).evaluate((element) => element.scrollIntoView({ block: "end", behavior: "instant" }));
+      const first = page.getByText(firstMessage, { exact: true });
+      await scrollUpUntil(() => first.waitFor({ state: "attached", timeout: 250 }).then(() => true, () => false), "Scrolling up must mount the fetched page");
     }
-    assert.deepEqual(await latestUser.evaluate((element) => ({
-      connected: element.isConnected,
-      text: element.textContent,
-    })), { connected: true, text: text(4998) }, "Prepending history must preserve existing message nodes");
     await latestUser.dispose();
     assert.ok(olderResponses.length >= 2, "Scrolling must fetch consecutive older pages");
-    let oldest = 4950;
+    let oldest = 5000 - PAGE;
     for (const response of olderResponses) {
       assert.equal(response.status(), 200);
       assert.equal(new URL(response.url()).searchParams.get("before"), `e${oldest}`);
       const older = (await response.json()).context;
-      assert.deepEqual(older.entryIds, ids(oldest - 50, oldest));
-      assert.equal(older.messages.length, 50);
-      oldest -= 50;
+      assert.deepEqual(older.entryIds, ids(oldest - PAGE, oldest));
+      assert.equal(older.messages.length, PAGE);
+      oldest -= PAGE;
       assert.equal(older.oldestEntryId, `e${oldest}`);
       assert.equal(older.hasMore, true);
     }
-    const rendered = await page.getByText(/^E2E message \d{4}$/).allTextContents();
+    // The mounted window starts at the oldest page and is one contiguous run.
     // The sidebar also displays the first message as the session title.
-    assert.deepEqual(rendered.filter((value) => value !== text(0)),
-      Array.from({ length: 5000 - oldest }, (_, i) => text(oldest + i)), "Missing, reordered, or duplicate chat messages");
+    // Single-message groups here, so the full 50-group window.
+    const rendered = (await page.getByText(/^E2E message \d{4}$/).allTextContents()).filter((value) => value !== text(0));
+    assert.deepEqual(rendered, Array.from({ length: 50 }, (_, i) => text(oldest + i)), "Missing, reordered, or duplicate chat messages");
     await page.screenshot({ path: join(artifacts, `history-${viewport.width}.png`) });
 
     await page.goto(`${base}/?session=${BRANCH}`, { waitUntil: "domcontentloaded" });
@@ -274,7 +292,8 @@ try {
     await page.locator("strong").filter({ hasText: "E2E markdown" }).waitFor();
     await page.locator("pre").filter({ hasText: "console.log('E2E code');" }).waitFor();
     await page.getByText("E2E final answer", { exact: true }).waitFor();
-    const processDetails = page.getByRole("button", { name: /^Process details/ });
+    // The collapsed steps row is named by its summary ("Ran 1 command"); thinking rows by their first line.
+    const processDetails = page.getByRole("button", { name: "Ran 1 command", exact: true });
     const thinking = page.getByRole("button", { name: /^Thinking/ });
     assert.equal(await processDetails.count(), 1);
     assert.equal(await thinking.count(), 0, "All thinking stays inside process details");
@@ -284,7 +303,7 @@ try {
     assert.equal(thinkingRequests.length, 0);
     await processDetails.click();
     assert.equal(await thinking.count(), 3);
-    assert.equal(await thinking.last().innerText(), "E2E final reasoning");
+    assert.equal(await thinking.last().getAttribute("aria-label"), "Thinking: E2E final reasoning");
     assert.equal(thinkingRequests.length, 0);
     for (const [index, text] of ["Intermediate thinking details.", "Follow-up thinking details.", "Final thinking details."].entries()) {
       await thinking.nth(index).click();
@@ -305,20 +324,18 @@ try {
     const heading = page.getByRole("heading", { name: "E2E compacted heading", exact: true });
     await heading.waitFor({ state: "attached" });
     if (viewport.width > 600) {
-      const node = page.locator("[data-minimap-node-index='0']");
-      await node.waitFor();
-      const rect = await node.boundingBox();
-      assert.ok(rect);
-      await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
-      const preview = page.locator("[data-minimap-preview-box]");
-      await preview.getByRole("button", { name: "E2E compaction anchor", exact: true }).waitFor();
-      await preview.getByRole("button", { name: "E2E compacted heading", exact: true }).click();
-      await page.waitForFunction(() => {
-        const heading = document.querySelector("[data-entry-id='answer'] h2");
-        const scroll = heading?.closest(".overflow-y-auto");
-        return heading && scroll && Math.abs(heading.getBoundingClientRect().top
-          - scroll.getBoundingClientRect().top - scroll.clientHeight * 0.3) < 5;
-      });
+      // The outline lists user prompts; jumping to one outside the loaded page fetches it.
+      await page.getByRole("button", { name: "Outline", exact: true }).hover();
+      await page.getByRole("navigation", { name: "Outline" })
+        .getByRole("button", { name: "E2E prompt outside the compacted page", exact: true }).click();
+      const jumped = page.locator("[data-entry-id='compacted-user']:not([data-message-role])");
+      await jumped.waitFor({ state: "visible" });
+      // Mounted is not enough: the jump must bring the prompt into the chat's view.
+      await page.waitForFunction((element) => {
+        const scroll = element.closest(".overflow-y-auto").getBoundingClientRect();
+        const rect = element.getBoundingClientRect();
+        return rect.top >= scroll.top - 1 && rect.top < scroll.bottom;
+      }, await jumped.elementHandle(), { timeout: 5000 });
       await page.screenshot({ path: join(artifacts, "compaction-minimap.png") });
 
       const selectSession = async (title, entryId) => {
@@ -337,20 +354,21 @@ try {
       };
       await selectSession(text(0), "e4999");
       const olderPage = page.waitForResponse((response) => response.url().includes(`/api/sessions/${LONG}/context?`));
-      await page.getByText("Scroll up to load earlier messages", { exact: true }).evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
-      await olderPage;
-      const olderMessage = page.locator("[data-entry-id='e4920']");
+      await scrollUpUntil(() => olderPage, "Scrolling up must fetch an older page");
+      const olderId = await page.locator("[data-entry-id^='e']:not([data-message-role])").first().getAttribute("data-entry-id");
+      const olderMessage = page.locator(`[data-entry-id='${olderId}']`);
       const olderOffset = await positionForReading(olderMessage);
       await selectSession("Render **E2E markdown**", "user");
-      const process = page.getByRole("button", { name: /process details/i });
+      const process = page.getByRole("button", { name: "Ran 1 command", exact: true });
       await process.click();
       const answerHeading = page.getByRole("heading", { name: "E2E reading position", exact: true });
       const answerOffset = await positionForReading(answerHeading);
-      await selectSession(text(0), "e4920");
+      await selectSession(text(0), olderId);
       assert.ok(Math.abs(await readingOffset(olderMessage) - olderOffset) < 5, "Returning to older history must restore its reading offset");
       await selectSession("Render **E2E markdown**", "user");
-      assert.equal(await process.getAttribute("aria-expanded"), "false");
-      assert.ok(Math.abs(await readingOffset(answerHeading) - answerOffset) < 5, "Collapsing process details on remount must not displace the answer");
+      // Open chat tabs stay mounted, so switching back keeps the steps open and the reading offset.
+      assert.equal(await process.getAttribute("aria-expanded"), "true");
+      assert.ok(Math.abs(await readingOffset(answerHeading) - answerOffset) < 5, "Switching back must not displace the answer");
 
       // Hold pagination until a different branch has loaded, exercising effect cancellation.
       let releaseHistory;
@@ -366,7 +384,7 @@ try {
       try {
         const pendingHistory = page.waitForRequest((request) => request.url().includes(`/api/sessions/${LONG}/context?`) && new URL(request.url()).searchParams.has("before"));
         await page.locator(`[title="${text(0)}"]`).click();
-        await pendingHistory;
+        await scrollUpUntil(() => pendingHistory, "Scrolling up must request an older page");
         await page.getByRole("button", { name: "Branches", exact: true }).click();
         await page.getByText("E2E alternate history branch", { exact: true }).click();
         await page.locator("[data-entry-id='alternate']:not([data-message-role])").waitFor({ state: "visible" });
@@ -376,7 +394,7 @@ try {
         await page.unroute(contextRoute);
         await page.unroute(agentRoute);
       }
-      console.log("PASS: session reading offsets, collapsed process details, and cancelled branch restoration");
+      console.log("PASS: session reading offsets, kept steps, and cancelled branch restoration");
       await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
       await heading.waitFor({ state: "visible" });
     }

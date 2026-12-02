@@ -39,6 +39,9 @@ export async function checkMarkdownLayoutAnchor(browser, url) {
           await document.fonts.ready;
           element.scrollTop = element.scrollHeight - element.clientHeight - distance;
         }, gap);
+        // Table chips appear only on hover, so point at the control first, like a reader would.
+        const rect = await button.evaluate((element) => element.getBoundingClientRect().toJSON());
+        await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
         await settle();
         const before = await measure();
         const label = `${name} (${position})`;
@@ -65,18 +68,18 @@ export async function checkMarkdownLayoutAnchor(browser, url) {
 
 export async function checkChatAppearanceReset(page) {
   const width = page.getByRole("slider", { name: "Chat content width", exact: true });
-  const fontSize = page.getByRole("slider", { name: "Chat font size", exact: true });
+  const fontSize = page.getByRole("slider", { name: "Content font size", exact: true });
   const resetWidth = page.getByRole("button", { name: "Reset chat content width", exact: true });
-  const resetFontSize = page.getByRole("button", { name: "Reset chat font size", exact: true });
+  const resetFontSize = page.getByRole("button", { name: "Reset content font size", exact: true });
   await width.press("End");
   await fontSize.press("End");
   await resetWidth.click();
   assert.equal(await width.inputValue(), "820");
-  assert.equal(await fontSize.inputValue(), "24", "Resetting width must preserve font size");
+  assert.equal(await fontSize.inputValue(), "18", "Resetting width must preserve font size");
   await width.press("End");
   await resetFontSize.click();
   assert.equal(await fontSize.inputValue(), "14");
-  assert.equal(await width.inputValue(), "2000", "Resetting font size must preserve width");
+  assert.equal(await width.inputValue(), "1200", "Resetting font size must preserve width");
   await resetWidth.click();
   assert.deepEqual(await page.evaluate(() => ({
     width: localStorage.getItem("pi-chat-content-width"),
@@ -84,7 +87,7 @@ export async function checkChatAppearanceReset(page) {
     appliedWidth: document.documentElement.style.getPropertyValue("--chat-content-max-width"),
     appliedFontSize: document.documentElement.style.getPropertyValue("--chat-content-font-size"),
   })), { width: "820", fontSize: "14", appliedWidth: "820px", appliedFontSize: "14px" });
-  await page.reload({ waitUntil: "networkidle" });
+  await page.reload({ waitUntil: "domcontentloaded" });
   const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -100,7 +103,7 @@ export async function checkChatAppearance(page) {
   const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
   const closeSettings = () => page.keyboard.press("Escape");
   const width = page.getByRole("slider", { name: "Chat content width", exact: true });
-  const fontSize = page.getByRole("slider", { name: "Chat font size", exact: true });
+  const fontSize = page.getByRole("slider", { name: "Content font size", exact: true });
   const font = (locator) => locator.evaluate((el) => getComputedStyle(el).fontSize);
   const fittedHeight = async () => {
     await page.waitForFunction(() => {
@@ -127,35 +130,42 @@ export async function checkChatAppearance(page) {
   await openSettings();
   await fontSize.press("End");
   await closeSettings();
-  assert.ok(await fittedHeight() > narrowHeight, "Increasing the font must grow the draft");
+  const grownHeight = await fittedHeight();
+  assert.ok(grownHeight > narrowHeight, "Increasing the font must grow the draft");
   await openSettings();
   await width.press("End");
   await fontSize.press("Home");
-  for (let i = 12; i < 18; i++) await fontSize.press("ArrowRight");
+  for (let i = 13; i < 18; i++) await fontSize.press("ArrowRight");
   await closeSettings();
   assert.equal(await textarea.inputValue(), draft);
-  assert.ok(await fittedHeight() < narrowHeight, "Widening must shrink the existing draft");
-  await page.reload({ waitUntil: "networkidle" });
+  // Compare at the same font: the width range (680–1200) is too narrow to beat a 4px larger font.
+  assert.ok(await fittedHeight() < grownHeight, "Widening must shrink the existing draft");
+  await page.reload({ waitUntil: "domcontentloaded" });
   await page.locator(".markdown-code-block pre").waitFor();
   assert.equal(await font(textarea), "18px");
   assert.equal(await font(page.locator(".markdown-user-message")), "18px");
-  assert.equal(await font(page.locator(".markdown-code-block pre")), "16.5px");
+  assert.equal(await font(page.locator(".markdown-code-block pre")), "17px", "Code keeps its 13px base plus the same offset");
 
   await openSettings();
-  assert.equal(await width.inputValue(), "2000");
+  assert.equal(await width.inputValue(), "1200");
   assert.equal(await fontSize.inputValue(), "18");
   await checkChatAppearanceReset(page);
   for (const viewport of [{ width: 1280, height: 600 }, { width: 320, height: 568 }]) {
     await page.setViewportSize(viewport);
-    await page.locator(".settings-section-host:not([hidden])").evaluate((el) => { el.scrollTop = el.scrollHeight; });
-    assert.equal(await page.locator(".settings-language-options button:last-child").evaluate((el) => {
+    // A phone shows the section list first.
+    const general = page.getByRole("button", { name: "General", exact: true });
+    if (await general.isVisible()) await general.click();
+    const lastLanguage = page.getByRole("radiogroup", { name: "Language", exact: true }).getByRole("radio").last();
+    await lastLanguage.scrollIntoViewIfNeeded();
+    assert.equal(await lastLanguage.evaluate((el) => {
       const rect = el.getBoundingClientRect();
       return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     }), true, "Every language option must remain reachable in a short settings panel");
   }
   await fontSize.press("Home");
   await closeSettings();
-  assert.equal(await font(textarea), "16px", "Mobile inputs retain the focus-zoom minimum");
+  // No 16px focus-zoom floor: inputs keep their designed size (maximum-scale stops iOS zoom).
+  assert.equal(await font(textarea), "13px");
   await textarea.fill("A mobile draft wraps and resizes within the available space.");
   await fittedHeight();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
