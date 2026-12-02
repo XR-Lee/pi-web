@@ -43,6 +43,11 @@ test("drop lines use whole group boundaries, not session rows or the mounted vir
   const dropdown = ["a", "b", "c"].map((key, i) => ({ key, top: i * 28, bottom: (i + 1) * 28 }));
   assert.deepEqual(projectDropAt(dropdown, "c", 0), { anchor: "a", position: "before", lineY: 0 });
   assert.deepEqual(projectDropAt(dropdown, "a", 100), { anchor: "c", position: "after", lineY: 84 });
+  // A drag never crosses the pinned boundary: drops clamp to the edge of the source's own group.
+  const grouped = ["p1", "p2", "u1", "u2"].map((key, i) => ({ key, top: i * 28, bottom: (i + 1) * 28, pinned: key.startsWith("p") }));
+  assert.deepEqual(projectDropAt(grouped, "p1", 1000), { anchor: "p2", position: "after", lineY: 56 });
+  assert.deepEqual(projectDropAt(grouped, "u2", -10), { anchor: "u1", position: "before", lineY: 56 });
+  assert.equal(projectDropAt(grouped.slice(1), "p2", 1000), null, "a lone pinned project has nowhere to go");
 });
 
 test("make-room math matches the committed order for every source/target and every expanded child row", () => {
@@ -106,6 +111,16 @@ test("reduced motion snaps and commits without a landing timer", (t) => {
   assert.deepEqual(h.moves, [["a", "c", "after"]]);
   assert.equal(h.view(), null);
   assert.equal(h.timers.size, 0);
+});
+
+test("a drop back in its own slot commits nothing (the saved neighbour may be a hidden or other-group slot)", (t) => {
+  const h = gestureHarness(t);
+  h.window.matchMedia = () => ({ matches: true });
+  h.down();
+  h.emit("pointermove", { clientY: 40 });
+  h.emit("pointerup", { clientY: 30 });
+  assert.deepEqual(h.moves, []);
+  assert.equal(h.view(), null);
 });
 
 // Exercise native listeners without a DOM/server or real user state.

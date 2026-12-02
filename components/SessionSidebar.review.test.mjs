@@ -153,10 +153,10 @@ test("project menus clamp using their measured height on desktop, phone, and in 
         workspaceProjects: [{ key: "p" }], workspaceKeyOf: (session) => session.projectKey,
         selectionBusy: false, beginSelection: noop, t: (key) => key, ArchiveIcon: noop,
         setProjectMenu: noop, setSelectedCwd: noop, setExplorerOpen: noop, saveExplorerOpen: noop,
-        setRenamingProjectKey: noop, moveProject: noop, updateSessionSidebarState: noop, setDeleteConfirm: noop,
+        setRenamingProjectKey: noop, moveProject: noop, pinnedProjects: [], setProjectPinned: noop, updateSessionSidebarState: noop, setDeleteConfirm: noop,
       });
       const items = menu.props.children.flat(Infinity).filter((child) => child?.props?.role === "menuitem");
-      assert.equal(items.length, archiveView ? 3 : 7, "includes all disabled items");
+      assert.equal(items.length, archiveView ? 3 : 8, "includes all disabled items");
       const remove = items.find((item) => item.props.children === "sidebar.removeEmptyProject");
       if (archiveView) assert.equal(remove, undefined, "a project with history cannot be forgotten");
       else {

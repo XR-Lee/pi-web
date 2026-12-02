@@ -15,14 +15,14 @@ import {
   getRpcSessionInfos,
   getRunningRpcSessionIds,
 } from "@/lib/rpc-manager";
-import { markFailedAgentsSeen, readSidebarState, updateSidebarState, updateProjectOrder, updateProjectName, SESSION_ID_PATTERN } from "@/lib/sidebar-state";
+import { markFailedAgentsSeen, readSidebarState, updateSidebarState, updateProjectOrder, updateProjectName, updateProjectPinned, SESSION_ID_PATTERN } from "@/lib/sidebar-state";
 import { isProjectKey, isProjectOrderUpdate, projectDisplayName } from "@/lib/project-groups";
 import { getSessionIdsWithUnsettledSubagents } from "@/lib/subagent-runtime";
 import { listSessionFamilies, familyHasMemberIn } from "@/lib/session-family";
 
 export const dynamic = "force-dynamic";
 
-// PATCH /api/sessions: { projectKey, name } renames a project, { seenFailedAgents } marks subagent failures seen,
+// PATCH /api/sessions: { projectKey, name } renames a project, { projectKey, pinned } pins it, { seenFailedAgents } marks subagent failures seen,
 // bulk archive, addProjects, or { move, before|after, addProjects? }.
 // Project moves are relative; the locked state is never replaced with a client's whole list.
 export async function PATCH(req: Request) {
@@ -32,6 +32,16 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: "Expected a JSON object" }, { status: 400 });
     }
     const record = body as Record<string, unknown>;
+    if ("projectKey" in record && "pinned" in record) {
+      if (Object.keys(record).length !== 2 || !isProjectKey(record.projectKey) || typeof record.pinned !== "boolean") {
+        return NextResponse.json({ error: "Send a projectKey and a pinned boolean" }, { status: 400 });
+      }
+      if (!await updateProjectPinned(record.projectKey, record.pinned)) {
+        return NextResponse.json({ error: "Pinned projects are full" }, { status: 409 });
+      }
+      invalidateSessionListCache();
+      return NextResponse.json({ ok: true });
+    }
     if ("projectKey" in record) {
       const name = projectDisplayName(record.name);
       if (Object.keys(record).some((key) => key !== "projectKey" && key !== "name") || !isProjectKey(record.projectKey) || name === undefined) {
@@ -136,6 +146,7 @@ export async function GET(req: Request) {
         archivedSessionIds: sidebarState.archived,
         projectOrder: sidebarState.projectOrder ?? [],
         projectNames: sidebarState.projectNames ?? {},
+        pinnedProjects: sidebarState.pinnedProjects ?? [],
         subagentsActiveSessionIds: getSessionIdsWithUnsettledSubagents(),
         runningSessionIds: getRunningRpcSessionIds(),
         awaitingInputSessionIds: getAwaitingInputRpcSessionIds(),

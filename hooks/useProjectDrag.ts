@@ -12,12 +12,14 @@ export function projectDragDecision(pointerType: string, phase: Phase, distance:
   return distance > 10 ? "cancel" : phase;
 }
 
-export interface ProjectDragBlock { key: string; top: number; bottom: number }
+/** A project drops only among blocks of its own group (pinned or not): dragging never changes a pin. */
+export interface ProjectDragBlock { key: string; top: number; bottom: number; pinned?: boolean }
 export interface ProjectDrop { anchor: string; position: "before" | "after"; lineY: number }
 
 /** Only block boundaries are drop positions, including groups outside the virtual window. */
 export function projectDropAt(blocks: readonly ProjectDragBlock[], key: string, y: number): ProjectDrop | null {
-  const candidates = blocks.filter((block) => block.key !== key);
+  const pinned = blocks.find((block) => block.key === key)?.pinned;
+  const candidates = blocks.filter((block) => block.key !== key && block.pinned === pinned);
   if (!candidates.length) return null;
   for (const block of candidates) {
     if (y < (block.top + block.bottom) / 2) return { anchor: block.key, position: "before", lineY: block.top };
@@ -114,9 +116,12 @@ export function useProjectDrag(options: Options) {
       optionsRef.current.onDrag?.(null);
       setView(null);
     };
-    const settle = (drop: ProjectDrop | null) => {
+    const settle = (target: ProjectDrop | null) => {
       const gesture = gestureRef.current;
-      if (!gesture || (gesture.settling && drop)) return;
+      if (!gesture || (gesture.settling && target)) return;
+      // A drop back in place is a cancel: the clamped anchor may not be the saved neighbour (hidden or other-group slots).
+      const { blocks } = optionsRef.current;
+      const drop = target && projectTargetIndex(blocks, gesture.key, target) !== blocks.findIndex((block) => block.key === gesture.key) ? target : null;
       gesture.settling = true;
       suppressClick.current = true;
       if (gesture.frame !== null) cancelAnimationFrame(gesture.frame);

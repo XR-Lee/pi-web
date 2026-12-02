@@ -98,6 +98,39 @@ test("project display name PATCH validates, stores in the sidebar file, reports 
   assert.equal(Object.keys((await list()).projectNames).length, 1000);
 });
 
+test("project pin PATCH validates, reports full stores with 409, and GET carries the pins", async (t) => {
+  const agentDir = await mkdtemp(join(tmpdir(), "project-pin-api-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousRegistry = globalThis.__piSessions;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  globalThis.__piSessions = new Map();
+  invalidateSessionListCache();
+  t.after(async () => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    globalThis.__piSessions = previousRegistry;
+    invalidateSessionListCache();
+    await rm(agentDir, { recursive: true, force: true });
+  });
+  const patch = (body) => bulkPatch(new Request("http://localhost/api/sessions", { method: "PATCH", body: JSON.stringify(body) }));
+  const list = async () => (await GET(new Request("http://localhost/api/sessions"))).json();
+  assert.deepEqual((await list()).pinnedProjects, []);
+  for (const body of [
+    { projectKey: "/work/a", pinned: "yes" }, { projectKey: "__proto__", pinned: true },
+    { projectKey: "/work/a", pinned: true, name: "x" }, { projectKey: "/work/a", pinned: null },
+  ]) assert.equal((await patch(body)).status, 400, JSON.stringify(body));
+  const before = await list();
+  assert.equal((await patch({ projectKey: "/work/a", pinned: true })).status, 200);
+  const pinned = await list();
+  assert.deepEqual(pinned.pinnedProjects, ["/work/a"]);
+  assert.ok(pinned.sessionListVersion > before.sessionListVersion);
+  assert.equal((await patch({ projectKey: "/work/a", pinned: false })).status, 200);
+  assert.deepEqual((await list()).pinnedProjects, []);
+  const path = join(agentDir, "pi-web", "sidebar-state.json");
+  await writeFile(path, JSON.stringify({ version: 1, pinned: [], archived: {}, pinnedProjects: Array.from({ length: 1000 }, (_, i) => `/p/${i}`) }));
+  assert.equal((await patch({ projectKey: "/work/new", pinned: true })).status, 409);
+});
+
 test("sidebar PATCH normalizes to family roots, syncs via list versions, never writes JSONL, and scanner activity restores archives", async (t) => {
   const agentDir = await mkdtemp(join(tmpdir(), "sidebar-api-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;

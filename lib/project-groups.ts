@@ -10,7 +10,7 @@ export interface RecentProject {
 }
 
 /** Unstored projects lead in recent-activity order; stored projects never move with activity. */
-export function getRecentProjects(sessions: readonly SessionInfo[], projectOrder: readonly string[] = []): RecentProject[] {
+export function getRecentProjects(sessions: readonly SessionInfo[], projectOrder: readonly string[] = [], pinnedProjects: readonly string[] = []): RecentProject[] {
   const latestByProject = new Map<string, { root: string; modified: string }>();
   for (const session of sessions) {
     const root = session.projectRoot ?? session.cwd;
@@ -23,7 +23,7 @@ export function getRecentProjects(sessions: readonly SessionInfo[], projectOrder
   }
   return orderProjects([...latestByProject.entries()]
     .sort((a, b) => b[1].modified.localeCompare(a[1].modified))
-    .map(([key, { root }]) => ({ key, root })), projectOrder);
+    .map(([key, { root }]) => ({ key, root })), projectOrder, pinnedProjects);
 }
 
 export const MAX_PROJECT_ORDER_KEYS = 1000;
@@ -74,11 +74,20 @@ export function isProjectNames(value: unknown): value is Record<string, string> 
     && projectNamesFit(value as Record<string, string>);
 }
 
-/** New keys first; existing (including hidden) slots survive. Input projects are newest first. */
-export function orderProjects<T extends { key: string }>(projects: readonly T[], order: readonly string[]): T[] {
+/** New keys first; existing (including hidden) slots survive. Input projects are newest first.
+ * Pinned projects lead; both groups keep the one shared manual order, so unpinning restores the old slot. */
+export function orderProjects<T extends { key: string }>(projects: readonly T[], order: readonly string[], pinnedProjects: readonly string[] = []): T[] {
   const rank = new Map(order.map((key, index) => [key, index]));
-  return [...projects.filter((project) => !rank.has(project.key)),
+  const ordered = [...projects.filter((project) => !rank.has(project.key)),
     ...projects.filter((project) => rank.has(project.key)).sort((a, b) => rank.get(a.key)! - rank.get(b.key)!)];
+  const pinned = new Set(pinnedProjects);
+  return [...ordered.filter((project) => pinned.has(project.key)), ...ordered.filter((project) => !pinned.has(project.key))];
+}
+
+/** Pinned keys may outlive their projects like hidden order slots; the store caps them like the order. */
+export function applyProjectPin(pinnedProjects: readonly string[], key: string, pinned: boolean): string[] {
+  if (pinned) return pinnedProjects.includes(key) ? [...pinnedProjects] : [...pinnedProjects, key];
+  return pinnedProjects.filter((item) => item !== key);
 }
 
 /** Relative operations are replayable against the latest locked state, never a list overwrite. */

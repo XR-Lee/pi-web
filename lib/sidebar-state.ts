@@ -4,13 +4,15 @@ import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import lockfile from "proper-lockfile";
 import { writePrivateFileAtomicSync } from "./atomic-file";
-import { applyProjectOrderUpdate, isProjectKey, isProjectNames, isProjectOrderUpdate, projectDisplayName, projectNamesFit, projectOrderFits, type ProjectOrderUpdate } from "./project-groups";
+import { applyProjectOrderUpdate, applyProjectPin, isProjectKey, isProjectNames, isProjectOrderUpdate, projectDisplayName, projectNamesFit, projectOrderFits, type ProjectOrderUpdate } from "./project-groups";
 
 export interface SidebarState {
   version: 1;
   pinned: string[];
   archived: Record<string, string>;
   projectOrder?: string[];
+  /** Project keys listed ahead of the others; their position still comes from projectOrder. */
+  pinnedProjects?: string[];
   /** Project display names keyed by project key; an absent key means no name. */
   projectNames?: Record<string, string>;
   readAt?: Record<string, number>;
@@ -53,6 +55,9 @@ function loadState(path: string): SidebarState {
     && (value.projectOrder === undefined || (Array.isArray(value.projectOrder)
       && value.projectOrder.every(isProjectKey) && new Set(value.projectOrder).size === value.projectOrder.length
       && projectOrderFits(value.projectOrder)))
+    && (value.pinnedProjects === undefined || (Array.isArray(value.pinnedProjects)
+      && value.pinnedProjects.every(isProjectKey) && new Set(value.pinnedProjects).size === value.pinnedProjects.length
+      && projectOrderFits(value.pinnedProjects)))
     && (value.projectNames === undefined || isProjectNames(value.projectNames))
     && (value.readAt === undefined || (isRecord(value.readAt) && Object.entries(value.readAt).every(([id, at]) =>
       SESSION_ID_PATTERN.test(id) && typeof at === "number" && Number.isFinite(at) && at >= 0)))
@@ -128,6 +133,23 @@ export async function updateProjectOrder(update: ProjectOrderUpdate, path = getS
     state.projectOrder = next;
     return true;
   }, path);
+}
+
+/** False (nothing written) when the store has no room for another pinned project. */
+export async function updateProjectPinned(projectKey: string, pinned: boolean, path = getSidebarStatePath()): Promise<boolean> {
+  if (!isProjectKey(projectKey) || typeof pinned !== "boolean") throw new Error("Invalid project pin update");
+  let stored = true;
+  await mutateSidebarState((state) => {
+    const next = applyProjectPin(state.pinnedProjects ?? [], projectKey, pinned);
+    if (!projectOrderFits(next)) {
+      stored = false;
+      return false;
+    }
+    if (JSON.stringify(next) === JSON.stringify(state.pinnedProjects ?? [])) return false;
+    state.pinnedProjects = next;
+    return true;
+  }, path);
+  return stored;
 }
 
 /** Sets a project's display name, or clears it when name is "". False (nothing written) when the store has no room. */

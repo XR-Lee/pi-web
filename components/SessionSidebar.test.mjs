@@ -443,7 +443,7 @@ test("projects have no pin toggle", () => {
 test("viewing a project keeps the saved order instead of promoting it", () => {
   const pinned = source.indexOf("[...pinnedCwds].reverse().forEach");
   const recent = source.indexOf("recentProjects.forEach(add)");
-  const membership = source.slice(source.indexOf("const workspaceProjects = useMemo"), source.indexOf("return orderProjects(projects, projectOrder)"));
+  const membership = source.slice(source.indexOf("const savedOrderProjects = useMemo"), source.indexOf("return orderProjects(projects, projectOrder)"));
   assert.ok(pinned >= 0 && pinned < recent);
   assert.match(source, /return orderProjects\(projects, projectOrder\)/);
   assert.doesNotMatch(membership, /selectedProject|selectedCwd/, "a restored cwd must not resurrect a deleted project");
