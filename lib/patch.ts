@@ -7,7 +7,7 @@ export interface SplitDiffCell {
 }
 
 export type SplitDiffRow =
-  | { type: "hunk"; text: string; skippedLines?: number | null }
+  | { type: "hunk"; text: string; skippedLines?: number | null; noteSide?: "old" | "new" | "both" }
   | { type: "line"; left: SplitDiffCell; right: SplitDiffCell };
 
 export interface SplitDiffFile {
@@ -36,13 +36,15 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
   let previousEnd: { old: number; new: number } | null = null;
   let removed: PendingChangeLine[] = [];
   let added: PendingChangeLine[] = [];
-  let changeNotes: string[] = [];
+  let changeNotes: { text: string; side: "old" | "new" | "both" }[] = [];
+  let lastLineSide: "old" | "new" | "both" = "both";
 
   const emptyCell = (): SplitDiffCell => ({ lineNo: null, text: "", type: "empty" });
   const flushChanges = () => {
     if (!current) {
       removed = [];
       added = [];
+      changeNotes = [];
       return;
     }
     const count = Math.max(removed.length, added.length);
@@ -55,7 +57,7 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
         : emptyCell();
       current.rows.push({ type: "line", left, right });
     }
-    for (const text of changeNotes) current.rows.push({ type: "hunk", text });
+    for (const note of changeNotes) current.rows.push({ type: "hunk", text: note.text, noteSide: note.side });
     removed = [];
     added = [];
     changeNotes = [];
@@ -105,7 +107,8 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     if (!current) continue;
 
     if (line.startsWith("\\ ")) {
-      changeNotes.push(line);
+      if (removed.length > 0 || added.length > 0) changeNotes.push({ text: line, side: lastLineSide });
+      else current.rows.push({ type: "hunk", text: line, noteSide: lastLineSide });
       continue;
     }
 
@@ -119,16 +122,20 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
         left: { lineNo: oldLineNo++, text: content, type: "context" },
         right: { lineNo: newLineNo++, text: content, type: "context" },
       });
+      lastLineSide = "both";
       if (hunkOldRemaining > 0) hunkOldRemaining--;
       if (hunkNewRemaining > 0) hunkNewRemaining--;
     } else if (prefix === "-") {
       removed.push({ lineNo: oldLineNo++, text: content });
+      lastLineSide = "old";
       if (hunkOldRemaining > 0) hunkOldRemaining--;
     } else if (prefix === "+") {
       added.push({ lineNo: newLineNo++, text: content });
+      lastLineSide = "new";
       if (hunkNewRemaining > 0) hunkNewRemaining--;
     } else if (line !== "") {
       flushChanges();
+      lastLineSide = "both";
       current.rows.push({ type: "hunk", text: line });
     }
   }
@@ -139,28 +146,45 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
   return parsed.length > 0 ? parsed : null;
 }
 
-export type UnifiedDiffRow = Extract<SplitDiffRow, { type: "hunk" }> | { type: "line"; cell: SplitDiffCell };
+export type UnifiedDiffRow =
+  | Extract<SplitDiffRow, { type: "hunk" }>
+  | { type: "line"; cell: SplitDiffCell; oldLineNo: number | null; newLineNo: number | null };
 
 /** Keep whole change blocks in patch order, rather than interleaving paired replacements. */
 export function unifiedDiffRows(rows: SplitDiffRow[]): UnifiedDiffRow[] {
   const result: UnifiedDiffRow[] = [];
   let removed: UnifiedDiffRow[] = [];
+  let oldNotes: UnifiedDiffRow[] = [];
   let added: UnifiedDiffRow[] = [];
+  let newNotes: UnifiedDiffRow[] = [];
   const flush = () => {
-    result.push(...removed, ...added);
+    for (const row of removed) result.push(row);
+    for (const row of oldNotes) result.push(row);
+    for (const row of added) result.push(row);
+    for (const row of newNotes) result.push(row);
     removed = [];
+    oldNotes = [];
     added = [];
+    newNotes = [];
   };
   for (const row of rows) {
-    if (row.type === "hunk") {
+    if (row.type === "hunk" && (row.noteSide === "old" || row.noteSide === "new")) {
+      if (row.noteSide === "old") oldNotes.push(row);
+      else newNotes.push(row);
+    } else if (row.type === "hunk") {
       flush();
       result.push(row);
     } else if (row.left.type === "context" || row.right.type === "context") {
       flush();
-      result.push({ type: "line", cell: row.right.type === "context" ? row.right : row.left });
+      result.push({
+        type: "line",
+        cell: row.right.type === "context" ? row.right : row.left,
+        oldLineNo: row.left.lineNo,
+        newLineNo: row.right.lineNo,
+      });
     } else {
-      if (row.left.type !== "empty") removed.push({ type: "line", cell: row.left });
-      if (row.right.type !== "empty") added.push({ type: "line", cell: row.right });
+      if (row.left.type !== "empty") removed.push({ type: "line", cell: row.left, oldLineNo: row.left.lineNo, newLineNo: null });
+      if (row.right.type !== "empty") added.push({ type: "line", cell: row.right, oldLineNo: null, newLineNo: row.right.lineNo });
     }
   }
   flush();

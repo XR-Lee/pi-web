@@ -1,8 +1,11 @@
 "use client";
 
-import { memo, useState, useRef, useEffect, useMemo, useId, type ReactNode } from "react";
+import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, useId, type CSSProperties, type ReactNode } from "react";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
+import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
+import vscDarkPlus from "react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus";
 import ReactMarkdown from "react-markdown";
+import { lightCodeTheme } from "@/lib/code-theme";
 import { MarkdownBody } from "./MarkdownBody";
 import { ImageGallery } from "./ImageGallery";
 import { ImageThumbs } from "./ImageThumbs";
@@ -17,6 +20,8 @@ import { LivePulseBeacon } from "./LivePulseBeacon";
 import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { usePrismLanguages } from "@/hooks/usePrismLanguages";
+import { useTheme } from "@/hooks/useTheme";
 import { ExportImageIcon, useExportImage } from "./ExportImage";
 import { formatDuration } from "@/lib/i18n/format";
 import { toolClockMs, type ToolClock, type ToolClocks } from "@/lib/tool-clock";
@@ -31,6 +36,7 @@ import { parseApplyPatch } from "@/lib/apply-patch";
 import { agyDelegationLabel, displayToolName, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
 import { resolveLocalFilePath } from "@/lib/file-links";
 import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
+import { getFileLanguage } from "@/lib/file-types";
 import { isThinkingExpandedByDefault, THINKING_EXPANDED_EVENT } from "@/lib/thinking-expansion-preference";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import { QuestionCard } from "./QuestionCard";
@@ -1560,7 +1566,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
         </pre>
       )}
 
-      {pendingDiff && <PairedDiffResult diff={{ files: pendingDiff }} />}
+      {pendingDiff && <PairedDiffResult diff={{ files: pendingDiff }} fallbackPath={previewPath} />}
       {/* ── Paired result — only shown when expanded ── */}
       {expanded && isApplyPatchTool && applyPatchText !== undefined && (
         <div className="step-body">
@@ -1591,6 +1597,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
         resultDiff ? (
           <PairedDiffResult
             diff={resultDiff}
+            fallbackPath={previewPath}
           />
         ) : (
           <PairedResult
@@ -1734,20 +1741,78 @@ function ToolResultImages({ images, thumbnails = false }: { images: ImageContent
 
 type ResultDiff = ({ text: string; files?: never } | { files: SplitDiffFile[]; text?: never }) & { hideLineNumbers?: boolean };
 
-function PairedDiffResult({ diff }: {
+const DIFF_SPLIT_MIN_WIDTH = 720;
+const CHAT_DIFF_HIGHLIGHT_MAX_LINES = 1_000;
+const CHAT_DIFF_HIGHLIGHT_MAX_BYTES = 128 * 1024;
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+const CHAT_DIFF_LINE_NUMBER_STYLE: CSSProperties = {
+  boxSizing: "border-box",
+  width: 40,
+  minWidth: 40,
+  paddingInline: 6,
+  textAlign: "right",
+  color: "var(--text-dim)",
+  // Same surface as the code (no tinted strip or rule), matching FileViewer's modern diff gutter.
+  background: "var(--bg)",
+  fontFamily: "var(--font-mono)",
+  fontSize: "calc(11px + var(--chat-font-size-offset, 0px))",
+  fontStyle: "normal",
+  fontVariantNumeric: "tabular-nums",
+  // Match the code line box despite the smaller metadata font (including zoom).
+  lineHeight: "calc((12px + var(--chat-font-size-offset, 0px)) * 1.55)",
+  userSelect: "none",
+  flexShrink: 0,
+  verticalAlign: "top",
+};
+
+// shortcut: per-line tokens lose multiline comment/template state; matches FileViewer's DiffLineCode.
+const ChatDiffLineCode = memo(function ChatDiffLineCode({ text, language, isDark }: {
+  text: string; language: string; isDark: boolean;
+}) {
+  return (
+    <SyntaxHighlighter
+      language={language}
+      style={isDark ? vscDarkPlus : lightCodeTheme}
+      PreTag="span"
+      CodeTag="span"
+      wrapLongLines
+      customStyle={{
+        margin: 0, padding: 0, border: 0, backgroundColor: "transparent",
+        display: "inline", overflow: "visible", fontFamily: "inherit",
+        fontSize: "inherit", lineHeight: "inherit", whiteSpace: "inherit", overflowWrap: "inherit",
+      }}
+      codeTagProps={{ style: { fontFamily: "inherit", fontSize: "inherit", lineHeight: "inherit" } }}
+    >
+      {text || "\u00a0"}
+    </SyntaxHighlighter>
+  );
+});
+
+function diffFileLanguage(file: SplitDiffFile, fallbackPath?: string): string {
+  const path = (file.newPath && file.newPath !== "/dev/null" ? file.newPath : undefined)
+    ?? (file.oldPath && file.oldPath !== "/dev/null" ? file.oldPath : undefined)
+    ?? fallbackPath;
+  return path ? getFileLanguage(path) : "text";
+}
+
+function PairedDiffResult({ diff, fallbackPath }: {
   diff: ResultDiff;
+  fallbackPath?: string;
 }) {
   return (
     <div className="step-body">
-      {diff.files ? <SplitDiffFiles files={diff.files} hideLineNumbers={diff.hideLineNumbers} /> : <SplitPatchView text={diff.text} hideLineNumbers={diff.hideLineNumbers} />}
+      {diff.files
+        ? <SplitDiffFiles files={diff.files} hideLineNumbers={diff.hideLineNumbers} fallbackPath={fallbackPath} />
+        : <SplitPatchView text={diff.text} hideLineNumbers={diff.hideLineNumbers} fallbackPath={fallbackPath} />}
     </div>
   );
 }
 
-function SplitPatchView({ text, hideLineNumbers }: { text: string; hideLineNumbers?: boolean }) {
+function SplitPatchView({ text, hideLineNumbers, fallbackPath }: { text: string; hideLineNumbers?: boolean; fallbackPath?: string }) {
   const files = useMemo(() => parseUnifiedPatch(text), [text]);
-  if (!files) return <PatchTextView text={text} />;
-  return <SplitDiffFiles files={files} hideLineNumbers={hideLineNumbers} />;
+  if (!files) return <PatchTextView text={text} fallbackPath={fallbackPath} />;
+  return <SplitDiffFiles files={files} hideLineNumbers={hideLineNumbers} fallbackPath={fallbackPath} />;
 }
 
 /**
@@ -1782,12 +1847,56 @@ function useDiffPage(content: unknown, total: number) {
   return { shown, controls };
 }
 
-export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFile[]; hideLineNumbers?: boolean }) {
+export function SplitDiffFiles({ files, hideLineNumbers, fallbackPath, defaultSplit = true }: { files: SplitDiffFile[]; hideLineNumbers?: boolean; fallbackPath?: string; defaultSplit?: boolean }) {
   const { t } = useI18n();
+  const { isDark } = useTheme();
   const mobile = useIsMobile();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [wide, setWide] = useState(defaultSplit);
+  // Match FileViewer's container-width split threshold (720 px): a desktop chat column
+  // beside the file panel is narrower than 720 px and reads much better unified.
+  useIsomorphicLayoutEffect(() => {
+    const box = rootRef.current;
+    if (!box) return;
+    const update = () => {
+      if (box.offsetWidth > 0) setWide(box.offsetWidth >= DIFF_SPLIT_MIN_WIDTH);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+  const split = !mobile && wide;
+  const dualLineNumbers = !split;
   const showFileHeaders = files.length > 1;
-  const layouts = useMemo(() => files.map((file) => (mobile ? unifiedDiffRows(file.rows) : file.rows)
-    .filter((row) => row.type !== "hunk" || row.skippedLines !== undefined)), [files, mobile]);
+  const fileLanguages = useMemo(
+    () => files.map((file) => diffFileLanguage(file, fallbackPath)),
+    [files, fallbackPath],
+  );
+  const canHighlight = useMemo(() => {
+    if (!fileLanguages.some((language) => language !== "text")) return false;
+    let lines = 0;
+    let bytes = 0;
+    const encoder = new TextEncoder();
+    for (const file of files) {
+      for (const row of file.rows) {
+        if (row.type !== "line") continue;
+        const cells = row.left.type === "context" ? [row.right] : [row.left, row.right];
+        for (const cell of cells) {
+          if (cell.type === "empty") continue;
+          lines += 1;
+          if (lines > CHAT_DIFF_HIGHLIGHT_MAX_LINES) return false;
+          bytes += encoder.encode(cell.text).byteLength;
+          if (bytes > CHAT_DIFF_HIGHLIGHT_MAX_BYTES) return false;
+        }
+      }
+    }
+    return true;
+  }, [files, fileLanguages]);
+  const prismReady = usePrismLanguages(canHighlight);
+  const layouts = useMemo(() => files.map((file) => (split ? file.rows : unifiedDiffRows(file.rows))
+    .filter((row) => row.type !== "hunk" || row.skippedLines !== undefined || row.noteSide !== undefined)), [files, split]);
   const total = layouts.reduce((n, rows) => n + rows.length, 0);
   const { shown, controls } = useDiffPage(files, total);
   const visibleFiles = [];
@@ -1795,13 +1904,18 @@ export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFil
   for (const [i, rows] of layouts.entries()) {
     if (shown < total && remaining === 0) break;
     const visible = remaining < rows.length ? rows.slice(0, remaining) : rows;
-    visibleFiles.push({ file: files[i], rows: visible });
+    visibleFiles.push({ file: files[i], language: fileLanguages[i], rows: visible });
     remaining -= visible.length;
   }
 
   return (
-    <div style={{ maxHeight: 560, overflowY: "auto", overflowX: "hidden", background: "var(--bg)" }}>
-      {visibleFiles.map(({ file, rows }, fileIndex) => (
+    <div ref={rootRef} style={{ maxHeight: 560, overflowY: "auto", overflowX: "hidden", background: "var(--bg)" }}>
+      {visibleFiles.map(({ file, language, rows }, fileIndex) => {
+        const highlight = canHighlight && prismReady && language !== "text";
+        const showLineNumbers = !hideLineNumbers && file.rows.some((row) =>
+          row.type === "line" && (row.left.lineNo !== null || row.right.lineNo !== null),
+        );
+        return (
         <div
           key={fileIndex}
           style={{
@@ -1816,7 +1930,7 @@ export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFil
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: mobile ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)",
+                gridTemplateColumns: split ? "minmax(0, 1fr) minmax(0, 1fr)" : "minmax(0, 1fr)",
                 fontFamily: "var(--font-ui)",
                 position: "sticky",
                 top: 0,
@@ -1825,34 +1939,76 @@ export function SplitDiffFiles({ files, hideLineNumbers }: { files: SplitDiffFil
                 borderBottom: "1px solid var(--border)",
               }}
             >
-               {mobile ? <SplitDiffHeader title={(file.newPath !== "/dev/null" && file.newPath) || file.oldPath || t("i18n.after")} side="right" /> : <>
+               {!split ? <SplitDiffHeader title={(file.newPath !== "/dev/null" && file.newPath) || file.oldPath || t("i18n.after")} side="right" /> : <>
                  <SplitDiffHeader title={file.oldPath || t("i18n.before")} side="left" />
                  <SplitDiffHeader title={file.newPath || t("i18n.after")} side="right" />
                </>}
             </div>
           )}
 
-          <div data-chat-diff-layout={mobile ? "unified" : "split"} style={{ display: "grid", gridTemplateColumns: mobile ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)" }}>
+          <div data-chat-diff-layout={split ? "split" : "unified"} style={{ display: "grid", gridTemplateColumns: split ? "minmax(0, 1fr) minmax(0, 1fr)" : "minmax(0, 1fr)" }}>
             {rows.map((row, rowIndex) => {
               if (row.type === "hunk") {
+                if (row.noteSide) {
+                  const noteStyle: CSSProperties = {
+                    padding: "1px 10px",
+                    fontSize: "calc(11px + var(--chat-font-size-offset, 0px))",
+                    color: "var(--text-dim)",
+                    background: "var(--bg)",
+                  };
+                  if (split && row.noteSide !== "both") {
+                    const isOld = row.noteSide === "old";
+                    return (
+                      <div key={rowIndex} data-diff-note-side={row.noteSide} style={{ display: "contents" }}>
+                        <div style={{ ...(isOld ? noteStyle : { background: "var(--bg-subtle)" }), borderRight: "1px solid var(--border)" }}>
+                          {isOld ? row.text : "\u00a0"}
+                        </div>
+                        <div style={isOld ? { background: "var(--bg-subtle)" } : noteStyle}>
+                          {isOld ? "\u00a0" : row.text}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={rowIndex} data-diff-note-side={row.noteSide} style={{ gridColumn: "1 / -1", ...noteStyle }}>
+                      {row.text}
+                    </div>
+                  );
+                }
                 return row.skippedLines === undefined ? null : (
-                  <div key={rowIndex} style={{ gridColumn: "1 / -1", padding: "3px 10px", fontFamily: "var(--font-ui)", color: "var(--text-dim)", background: "var(--bg-panel)" }}>
+                  <div key={rowIndex} style={{ gridColumn: "1 / -1", padding: "2px 12px", fontFamily: "var(--font-ui)", fontSize: "calc(11px + var(--chat-font-size-offset, 0px))", color: "var(--text-dim)", background: "var(--bg-panel)", borderBlock: "1px solid var(--border)" }}>
                     ⋯ {row.skippedLines === null ? t("diff.unchangedUnknown") : t("diff.unchangedLines", { count: row.skippedLines })}
                   </div>
                 );
               }
-              if ("cell" in row) return <SplitDiffCellView key={rowIndex} cell={row.cell} side="right" hideLineNumbers={hideLineNumbers} />;
+              if ("cell" in row) {
+                return (
+                  <SplitDiffCellView
+                    key={rowIndex}
+                    cell={row.cell}
+                    side="right"
+                    showLineNumbers={showLineNumbers}
+                    dualLineNumbers={dualLineNumbers}
+                    oldLineNo={row.oldLineNo}
+                    newLineNo={row.newLineNo}
+                    language={language}
+                    highlight={highlight}
+                    isDark={isDark}
+                  />
+                );
+              }
 
               return (
                 <div key={rowIndex} style={{ display: "contents" }}>
-                  <SplitDiffCellView cell={row.left} side="left" hideLineNumbers={hideLineNumbers} />
-                  <SplitDiffCellView cell={row.right} side="right" hideLineNumbers={hideLineNumbers} />
+                  <SplitDiffCellView cell={row.left} side="left" showLineNumbers={showLineNumbers} language={language} highlight={highlight} isDark={isDark} />
+                  <SplitDiffCellView cell={row.right} side="right" showLineNumbers={showLineNumbers} language={language} highlight={highlight} isDark={isDark} />
                 </div>
               );
             })}
           </div>
         </div>
-      ))}
+        );
+      })}
       {controls}
     </div>
   );
@@ -1876,19 +2032,39 @@ function SplitDiffHeader({ title, side }: { title: string; side: "left" | "right
   );
 }
 
-function SplitDiffCellView({ cell, side, hideLineNumbers }: { cell: SplitDiffCell; side: "left" | "right"; hideLineNumbers?: boolean }) {
-  const bg =
-    cell.type === "added"
-      ? "color-mix(in srgb, var(--success) 12%, transparent)"
-      : cell.type === "removed"
-      ? "color-mix(in srgb, var(--danger) 13%, transparent)"
-      : cell.type === "empty"
-      ? "var(--bg-subtle)"
-      : "transparent";
-  const marker =
-    cell.type === "added" ? "+" : cell.type === "removed" ? "-" : " ";
-  const markerColor =
-    cell.type === "added" ? "var(--success)" : cell.type === "removed" ? "var(--danger)" : "var(--text-dim)";
+function SplitDiffCellView({
+  cell,
+  side,
+  showLineNumbers,
+  dualLineNumbers,
+  oldLineNo,
+  newLineNo,
+  language,
+  highlight,
+  isDark,
+}: {
+  cell: SplitDiffCell;
+  side: "left" | "right";
+  showLineNumbers: boolean;
+  dualLineNumbers?: boolean;
+  oldLineNo?: number | null;
+  newLineNo?: number | null;
+  language: string;
+  highlight: boolean;
+  isDark: boolean;
+}) {
+  const added = cell.type === "added";
+  const removed = cell.type === "removed";
+  const bg = added
+    ? "color-mix(in srgb, var(--success) 12%, transparent)"
+    : removed
+    ? "color-mix(in srgb, var(--danger) 14%, transparent)"
+    : cell.type === "empty"
+    ? "var(--bg-subtle)"
+    : "transparent";
+  const marker = added ? "+" : removed ? "-" : " ";
+  const markerColor = added ? "var(--success)" : removed ? "var(--danger)" : "var(--text-dim)";
+  const accentBar = added || removed ? `inset 3px 0 0 ${markerColor}` : undefined;
 
   return (
     <div
@@ -1897,26 +2073,23 @@ function SplitDiffCellView({ cell, side, hideLineNumbers }: { cell: SplitDiffCel
         minWidth: 0,
         background: bg,
         borderRight: side === "left" ? "1px solid var(--border)" : "none",
+        ...(!showLineNumbers && accentBar ? { boxShadow: accentBar } : {}),
       }}
     >
-      {!hideLineNumbers && <span
-        style={{
-          width: 42,
-          padding: "0 6px",
-          textAlign: "right",
-          color: "var(--text-dim)",
-          userSelect: "none",
-          background: "var(--bg-panel)",
-          borderRight: "1px solid var(--border)",
-          flexShrink: 0,
-        }}
-      >
-        {cell.lineNo ?? ""}
-      </span>}
+      {showLineNumbers && (
+        <span style={accentBar ? { ...CHAT_DIFF_LINE_NUMBER_STYLE, boxShadow: accentBar } : CHAT_DIFF_LINE_NUMBER_STYLE}>
+          {dualLineNumbers ? (oldLineNo ?? "") : (cell.lineNo ?? "")}
+        </span>
+      )}
+      {showLineNumbers && dualLineNumbers && (
+        <span style={CHAT_DIFF_LINE_NUMBER_STYLE}>
+          {newLineNo ?? ""}
+        </span>
+      )}
       <span
         style={{
-          width: 18,
-          padding: "0 5px",
+          minWidth: 16,
+          padding: "0 6px",
           color: markerColor,
           userSelect: "none",
           flexShrink: 0,
@@ -1928,24 +2101,36 @@ function SplitDiffCellView({ cell, side, hideLineNumbers }: { cell: SplitDiffCel
         style={{
           flex: 1,
           minWidth: 0,
-          padding: "0 10px 0 0",
+          padding: "0 8px 0 0",
           color: cell.type === "empty" ? "var(--text-dim)" : "var(--text)",
           whiteSpace: "pre-wrap",
           overflowWrap: "anywhere",
         }}
       >
-        {cell.text || "\u00a0"}
+        {highlight && cell.type !== "empty"
+          ? <ChatDiffLineCode text={cell.text} language={language} isDark={isDark} />
+          : (cell.text || "\u00a0")}
       </span>
     </div>
   );
 }
 
-function PatchTextView({ text }: { text: string }) {
+function PatchTextView({ text, fallbackPath }: { text: string; fallbackPath?: string }) {
+  const { isDark } = useTheme();
   const lines = useMemo(() => text.split(/\r?\n/), [text]);
+  const language = fallbackPath ? getFileLanguage(fallbackPath) : "text";
+  const canHighlight = useMemo(() => (
+    language !== "text"
+    && lines.length <= CHAT_DIFF_HIGHLIGHT_MAX_LINES
+    && text.length <= CHAT_DIFF_HIGHLIGHT_MAX_BYTES
+    && new TextEncoder().encode(text).byteLength <= CHAT_DIFF_HIGHLIGHT_MAX_BYTES
+  ), [language, lines.length, text]);
+  const prismReady = usePrismLanguages(canHighlight);
+  const highlight = canHighlight && prismReady;
   const { shown, controls } = useDiffPage(text, lines.length);
 
   return (
-    <div style={{ maxHeight: 520, overflowY: "auto", overflowX: "hidden", fontFamily: "var(--font-mono)", fontSize: "calc(12px + var(--chat-font-size-offset, 0px))", lineHeight: 1.55, minWidth: 0 }}>
+    <div style={{ maxHeight: 520, overflowY: "auto", overflowX: "hidden", background: "var(--bg)", fontFamily: "var(--font-mono)", fontSize: "calc(12px + var(--chat-font-size-offset, 0px))", lineHeight: 1.55, minWidth: 0 }}>
       {lines.slice(0, shown).map((line, i) => {
         const kind =
           line.startsWith("@@") ? "hunk" :
@@ -1954,14 +2139,15 @@ function PatchTextView({ text }: { text: string }) {
           "context";
         const bg =
           kind === "added" ? "color-mix(in srgb, var(--success) 12%, transparent)" :
-          kind === "removed" ? "color-mix(in srgb, var(--danger) 13%, transparent)" :
-          kind === "hunk" ? "color-mix(in srgb, var(--accent) 12%, transparent)" :
+          kind === "removed" ? "color-mix(in srgb, var(--danger) 14%, transparent)" :
+          kind === "hunk" ? "var(--bg-panel)" :
           "transparent";
-        const color =
+        const accentColor =
           kind === "added" ? "var(--success)" :
           kind === "removed" ? "var(--danger)" :
           kind === "hunk" ? "var(--accent)" :
-          "var(--text)";
+          undefined;
+        const color = kind === "hunk" ? "var(--accent)" : "var(--text)";
 
         return (
           <div
@@ -1969,32 +2155,34 @@ function PatchTextView({ text }: { text: string }) {
             style={{
               display: "flex",
               background: bg,
-              borderLeft: kind === "added"
-                ? "3px solid var(--success)"
-                : kind === "removed"
-                ? "3px solid var(--danger)"
-                : kind === "hunk"
-                ? "3px solid var(--accent)"
-                : "3px solid transparent",
+              ...(kind === "hunk" ? { borderBlock: "1px solid var(--border)" } : {}),
             }}
           >
             <span
-              style={{
-                width: 48,
-                padding: "0 8px",
-                color: "var(--text-dim)",
-                background: "var(--bg-panel)",
-                borderRight: "1px solid var(--border)",
-                textAlign: "right",
-                userSelect: "none",
-                flexShrink: 0,
-              }}
+              style={accentColor
+                ? { ...CHAT_DIFF_LINE_NUMBER_STYLE, boxShadow: `inset 3px 0 0 ${accentColor}` }
+                : CHAT_DIFF_LINE_NUMBER_STYLE}
             >
               {i + 1}
             </span>
-            <span style={{ padding: "0 10px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color }}>
-              {line || "\u00a0"}
-            </span>
+            {kind === "added" || kind === "removed" ? (
+              <>
+                <span style={{ minWidth: 16, padding: "0 6px", color: accentColor, userSelect: "none", flexShrink: 0 }}>
+                  {line[0]}
+                </span>
+                <span style={{ flex: 1, minWidth: 0, padding: "0 8px 0 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color }}>
+                  {highlight
+                    ? <ChatDiffLineCode text={line.slice(1)} language={language} isDark={isDark} />
+                    : (line.slice(1) || "\u00a0")}
+                </span>
+              </>
+            ) : (
+              <span style={{ flex: 1, minWidth: 0, padding: "0 8px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color }}>
+                {highlight && kind === "context"
+                  ? <ChatDiffLineCode text={line} language={language} isDark={isDark} />
+                  : (line || "\u00a0")}
+              </span>
+            )}
           </div>
         );
       })}
