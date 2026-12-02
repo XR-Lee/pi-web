@@ -13,7 +13,7 @@ import { lineRangeFromHref, pdfPageFromHref, resolveLocalFileHref, shouldOpenLoc
 import { parsePreviewTarget, requestPreview } from "@/lib/preview-target";
 import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
-import { markdownAppUrlTransform, markdownRehypePlugins, markdownRemarkPlugins, markdownTextLayoutRemarkPlugins, markdownUserRemarkPlugins, markdownUrlTransform, normalizeDisplayMath, normalizeLocalFileLinks } from "@/lib/markdown";
+import { hideIncompleteStreamingLink, markdownAppUrlTransform, markdownRehypePlugins, markdownRemarkPlugins, markdownTextLayoutRemarkPlugins, markdownUserRemarkPlugins, markdownUrlTransform, normalizeDisplayMath, normalizeLocalFileLinks } from "@/lib/markdown";
 import { parseStreamingFence, splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import { findHeadingBySlug } from "@/lib/markdown-outline";
 import { ImagePreview } from "./ImagePreview";
@@ -215,10 +215,11 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       {blocks.map((block, index) => {
         const fence = isStreaming ? parseStreamingFence(block) : null;
         if (fence) return <MarkdownFence key={index} code={fence.code} lang={fence.lang} isStreaming />;
+        const isStreamingTail = Boolean(isStreaming && index === blocks.length - 1);
         return (
         <MarkdownBlock
           key={index}
-          markdown={block}
+          markdown={isStreamingTail ? hideIncompleteStreamingLink(block) : block}
           streaming={isStreaming}
           remarkPlugins={classNames.includes("markdown-custom-message") ? markdownTextLayoutRemarkPlugins
             : classNames.includes("markdown-user-message") ? markdownUserRemarkPlugins : markdownRemarkPlugins}

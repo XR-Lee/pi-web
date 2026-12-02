@@ -92,6 +92,62 @@ export function normalizeLocalFileLinks(markdown: string): string {
   });
 }
 
+/**
+ * While a reply is streaming, hide an unclosed trailing Markdown link destination
+ * (`[label](file:///...` or `[label](https://...`) so long file paths do not flash
+ * and wrap before the closing `)` arrives.
+ */
+export function hideIncompleteStreamingLink(markdown: string): string {
+  const match = /(!?)\[([^[\]\r\n]+)\]\(([^\r\n()]*)$/.exec(markdown);
+  if (!match) return markdown;
+  const [, bang, label, target] = match;
+  const bracketIndex = match.index + bang.length;
+
+  // Escaped `[` is literal text, not a link.
+  let backslashes = 0;
+  for (let i = bracketIndex - 1; i >= 0 && markdown[i] === "\\"; i--) backslashes++;
+  if (backslashes % 2 === 1) return markdown;
+
+  // Allow empty target (just after `](`), single-token URLs/paths, or space-containing local paths.
+  if (target.length > 0 && /\s/.test(target) && !/^(?:<|file:\/\/|\/(?!\/)|[a-z]:\/)/i.test(target)) {
+    return markdown;
+  }
+
+  // Skip when the trailing match sits inside an open fenced code block or inline code span.
+  const prefix = markdown.slice(0, match.index);
+  let fenceChar = "";
+  let fenceLength = 0;
+  let inlineCodeMarkerSize = 0;
+  for (const line of prefix.split("\n")) {
+    if (fenceChar) {
+      const close = new RegExp(`^ {0,3}${fenceChar}{${fenceLength},}[ \\t]*$`);
+      if (close.test(line)) {
+        fenceChar = "";
+        fenceLength = 0;
+      }
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (open && inlineCodeMarkerSize === 0) {
+      const marker = open[1];
+      if (marker[0] !== "`" || !line.slice(open[0].length).includes("`")) {
+        fenceChar = marker[0];
+        fenceLength = marker.length;
+        continue;
+      }
+    }
+    inlineCodeMarkerSize = updateInlineCodeMarker(line, inlineCodeMarkerSize);
+  }
+  if (fenceChar || inlineCodeMarkerSize > 0) return markdown;
+
+  // Skip indented code lines (4+ spaces or leading tab on the final line).
+  const lastLineStart = prefix.lastIndexOf("\n") + 1;
+  const lastLinePrefix = prefix.slice(lastLineStart);
+  if (/^(?: {4}|\t)/.test(lastLinePrefix)) return markdown;
+
+  return `${prefix}${label}`;
+}
+
 // Blank code spans in place, with updateInlineCodeMarker's run matching (`markerSize`: a span
 // carried over from earlier lines), so only a tag outside them opens a raw block. Columns
 // stay valid for the closing-tag search in the line as written.

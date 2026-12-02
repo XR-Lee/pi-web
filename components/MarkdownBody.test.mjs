@@ -439,3 +439,15 @@ test("keeps an extension message's text layout as pi's TUI does", () => {
   // Other messages stay as they were.
   assert.match(renderMarkdown("one\n  two"), /<p>one\ntwo<\/p>/);
 });
+
+test("hides an unclosed trailing file link destination while streaming, then renders the link once closed", () => {
+  const streaming = renderMarkdown("See [ChatInput.tsx](file:///home/me/pi-web/components/ChatInput.tsx#L10", { isStreaming: true });
+  assert.match(streaming, /<p>See ChatInput\.tsx<\/p>/);
+  assert.doesNotMatch(streaming, /file:\/\/\//);
+
+  const closed = renderMarkdown("See [ChatInput.tsx](file:///home/me/pi-web/components/ChatInput.tsx#L10)", { isStreaming: true });
+  assert.match(closed, /<a href="file:\/\/\/home\/me\/pi-web\/components\/ChatInput\.tsx#L10"[^>]*>ChatInput\.tsx<\/a>/);
+
+  const stopped = renderMarkdown("See [ChatInput.tsx](file:///home/me/pi-web/components/ChatInput.tsx#L10", { isStreaming: false });
+  assert.match(stopped, /file:\/\/\/home\/me\/pi-web\/components\/ChatInput\.tsx#L10/);
+});
