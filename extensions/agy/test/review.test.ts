@@ -142,16 +142,21 @@ test("after /reload (module re-evaluated, runtime kept) tool turns still work", 
 
 // --- background / wake (review of c054a70) ---
 
-test("after Stop, late agy output opens no reply and late permission requests are refused", async () => {
+test("after Stop, a denied late command neither wakes the session nor holds the next reply open", { timeout: 10_000 }, async () => {
   const { session } = await createSession(env);
   const run = session.prompt("SCRIPT:stoplate");
-  await sleep(300);
+  await until(() => promptsWith("SCRIPT:stoplate").length > 0);
+  const sid = promptsWith("SCRIPT:stoplate").at(-1).params.sessionId;
   await session.abort();
   await run;
   await until(() => env.frames().some((f) => f.lateOutcome), 5000);
   assert.equal(env.frames().find((f) => f.lateOutcome).lateOutcome, "deny");
   await sleep(500);
   assert.ok(!session.messages.some((m: any) => m.role === "custom" && m.customType === "agy-wake"));
+  assert.equal(runtime().sessions.get(sid).toolsRunning, false, "a denied command will never report completion");
+  await session.prompt("after stop");
+  assert.equal(env.prompts().at(-1).params.sessionId, sid);
+  assert.match(lastText(session), /after stop$/);
 });
 
 test("a daemon started during agy's own report does not hold that reply open", async () => {

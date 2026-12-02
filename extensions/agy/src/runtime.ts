@@ -620,16 +620,18 @@ export class Runtime {
     if (!s) return cancelled;
     const tc = params.toolCall ?? {};
     const isQuestion = typeof tc.toolCallId === "string" && tc.toolCallId.startsWith("interaction_");
-    if (tc.toolCallId && !isQuestion) { // a question is not a tool: it would never get a terminal update
-      const state = mergeToolUpdate(s.tools.get(tc.toolCallId), tc);
-      s.tools.set(state.id, state);
-    }
     const options: any[] = Array.isArray(params.options) ? params.options : [];
     if (!isQuestion) {
       // Fallback for tool approvals that agy still forwards instead of handling itself.
-      const pick = s.ephemeral || s.stopped
+      const deny = s.ephemeral || s.stopped;
+      const pick = deny
         ? options.find((o) => o.kind === "reject_once")
         : options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always");
+      // A refused command may never send a terminal update; don't make the next turn wait for it.
+      if (!deny && pick && tc.toolCallId) {
+        const state = mergeToolUpdate(s.tools.get(tc.toolCallId), tc);
+        s.tools.set(state.id, state);
+      }
       return pick ? { outcome: { outcome: "selected", optionId: pick.optionId } } : cancelled;
     }
     // agy asking the user a question (pick one of its options) is not an approval: ask.
