@@ -39,7 +39,7 @@ test("projects section owns workspace sessions and new-session actions", () => {
   assert.match(source, /indent=\{14\}/);
   assert.doesNotMatch(source, /depth=\{1\}/);
   assert.doesNotMatch(source, /SidebarChevron/);
-  assert.match(source, /<ProjectFolderIcon open=\{singleProject \? dropdownOpen : expanded\} \/>/);
+  assert.match(source, /<ProjectFolderIcon open=\{singleProject \? dropdownOpen : expanded\} pinnedLabel=/);
   assert.doesNotMatch(source, /inactiveWorktreeSelector/);
 });
 

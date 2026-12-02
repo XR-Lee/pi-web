@@ -182,14 +182,17 @@ test("all steer/follow-up entrances restore pending edits rather than queue them
 
 test("replaceMessage returns false for occupied or stale composers and true only after text/media restore", async () => {
   const method = find(files.input, (node) => ts.isMethodDeclaration(node) && node.name.getText(files.input) === "replaceMessage");
-  for (const refusal of ["text", "image", "pending-image", "typed-late", "key-changed", "unmounted", null]) {
+  for (const refusal of ["text", "skill", "image", "pending-image", "typed-late", "key-changed", "unmounted", null]) {
     const media = Promise.withResolvers();
     const writes = [];
     const bindings = {
       textareaRef: ref(null), valueRef: ref(refusal === "text" ? "my draft" : ""),
       attachedImagesRef: ref(refusal === "image" ? [{}] : []), pendingImageCountRef: ref(refusal === "pending-image" ? 1 : 0),
       draftKeyRef: ref("session"), imageProcessEpochRef: ref(0),
-      quotesRef: ref([]), setQuotes: noop, splitQuotedPrompt: (text) => ({ quotes: [], message: text }),
+      attachedSkillsRef: ref(refusal === "skill" ? ["ponytail"] : []), setAttachedSkills: noop,
+      quotesRef: ref([]), setQuotes: noop,
+      splitComposerDraft: (text) => ({ skills: [], quotes: [], message: text }),
+      joinComposerDraft: (_skills, _quotes, text) => text,
       canRestoreUserMessage: (value, images, pending) => !value.trim() && !images && !pending,
       getUserMessageText: (message) => message.content,
       getUserMessageDraftImages: () => media.promise, draftImagesToAttachedImages: (images) => images,

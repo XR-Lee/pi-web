@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
 import { createJiti } from "jiti";
-const { recalledQueuedPrompts } = await createJiti(import.meta.url).import("../lib/queued-messages.ts");
+const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+const { recalledQueuedPrompts } = await jiti.import("../lib/queued-messages.ts");
+const { mergeRecalledPromptTexts } = await jiti.import("../lib/draft-store.ts");
 const file = ts.createSourceFile("hook.ts", await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function find(root, predicate) {
   if (predicate(root)) return root;
@@ -61,7 +63,7 @@ test("detached compact failure restores the original command after its caller cl
 
 test("Recall and Stop share text/image restoration into the originating draft", () => {
   const h = setup();
-  const restore = callback("restoreRecalledQueue", { ...h.bindings, recalledQueuedPrompts });
+  const restore = callback("restoreRecalledQueue", { ...h.bindings, recalledQueuedPrompts, mergeRecalledPromptTexts });
   const image = { data: "aW1hZ2U=", mimeType: "image/png" };
   restore({ steering: [{ text: "first", images: [image] }], followUp: [{ text: "second", images: [] }] });
   assert.deepEqual(h.restored, [["first\n\nsecond", [{ ...image, previewUrl: "" }], "sending-draft"]]);
