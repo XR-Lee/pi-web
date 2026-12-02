@@ -1,13 +1,13 @@
 # AGENTS.md
 
-pi-web 内置的 Antigravity provider（原 pi-agy-acp 扩展包，旧仓库已归档）：把官方 Antigravity CLI 的 `agy acp` 接成 pi 的 provider `antigravity`。pi-web 按文件路径加载 `src/index.ts`（`lib/agy.ts`），不经过 Next 打包；开关在 Settings › Models。
+内置 `antigravity` provider 通过 `agy acp` 调用官方 CLI。宿主从 `lib/agy.ts` 按路径加载 `src/index.ts`，不要改为 Next 静态导入。
 
 ## 开发流程
 
 - 检查（在 pi-web 根目录）：
   - `npm run test:agy`：单元测试，加上通过真实 pi SDK、用 `test/fake-agy` 模拟 agy 的端到端测试；也包含在 `npm test` 里；
   - `npm run typecheck:agy`。本目录不参加 pi-web 的 lint 和根 `tsc`。
-- 改动涉及和 agy 的协议交互时，另跑 `cd extensions/agy && npm run smoke`。它连接真实 agy（gemini-3.8-flash、low），会消耗少量额度，只在需要时运行。
+- 改 ACP 协议交互时，另跑 `cd extensions/agy && npm run smoke`。它调用真实 agy，会消耗额度；模型以 `test/smoke-real-agy.ts` 为准。
 - 改动影响 pi-web 显示时，在 dev server（30143）上打开内置开关目测；不要动 30141 的稳定服务。
 - 修 bug 时先补一个能复现问题的测试。fake agent 的脚本按 `SCRIPT:<name>` 来选择，需要新场景就在 `test/fake-agent.ts` 里加；真实抓包里的时序用 `SCRIPT:replay <文件>` 重放（`test/fixtures/`，放进仓库前把会话 id 换掉）。
 - 涉及 pi-web 怎么调用 provider 的改动（子代理、side chat、自动命名、工具预设、压缩），在 `test/host.test.ts` 里按 pi-web 的做法复现。
@@ -21,9 +21,9 @@ pi-web 内置的 Antigravity provider（原 pi-agy-acp 扩展包，旧仓库已�
 
 详见 `docs/design.md`。改动以下任何一条之前，先和维护者确认：
 
-- 共享 `agy acp` 默认加 `--dangerously-skip-permissions`，登录不加。仅在 agy 仍发来 ACP 请求时沿用原回调：聊天权限自动确认，维护类请求或已按 Stop 的回合收到普通权限请求则拒绝，`interaction_*` 提问交给用户。不保证真实 agy 会上报提问；Stop 仍发送 `session/cancel`。
-- 发给 agy 的只有用户输入、图片、pi-web 子代理的完成通知、其他模型插话的简短说明、必要时带标记的历史转录、只读会话的一行说明，以及压缩时代发的 `/compact`。不发送 pi 的 system prompt、工具清单或 skills。允许委派的 pi-web 会话会挂一个仅提供子代理工具的 MCP server。
-- pi-web 子代理（design 3.14）：只认 v2 桥。MCP 工具对齐原生的 `Agent`、`get_subagent_result`、`steer_subagent`、`abort_subagent`。只在用户明确要求时委派，`Agent` 只能后台运行，读取结果的等待上限为 170 秒。执行和完成通知由 pi-web 管理，agy 不用命令等待或轮询。父会话按 Stop 不停子代理，宿主暂停投递直到用户下一次发消息；子代理会话不挂 MCP。
+- 共享进程用 `agy acp --dangerously-skip-permissions`，登录不加此参数。仅对 agy 上报的请求应答：聊天放行，维护会话或已停止的回合拒绝工具权限，`interaction_*` 由用户回答。Stop 发 `session/cancel`，不依赖权限回调。
+- 不向 agy 发送 pi 的 system prompt、工具清单或 skills；允许发送的输入见 `docs/design.md` 第 4 节。
+- 仅在允许委派的父会话挂载 v2 子代理 MCP 桥；仅按用户明确要求后台委派，完成通知由宿主投递，不用命令轮询。父会话 Stop 不终止子代理。工具契约见 `docs/design.md` §3.14。
 - agy 执行过的操作用隐藏的镜像工具（`agy_*`）展示，镜像工具只等待 ACP 的结果，绝不重新执行。
 - 不把 agy 的 slash 命令注册到 pi，不提供 agy mode 切换；管理命令只有 `/agy`。
 - 压缩不取消 pi 自己的流程：pi 的 `/compact` 先让 agy 压缩再照常做摘要，`/agy compact` 只压缩 agy。
