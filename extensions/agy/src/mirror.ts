@@ -215,6 +215,7 @@ async function patchFor(s: ToolState): Promise<{ patch: string; located: boolean
   if (!d?.oldText) return undefined;
   let start = 1;
   let located = false;
+  let atEof = false;
   try {
     // Only a unique, non-empty match in a small file supplies reliable line numbers.
     const st = await fs.stat(d.path);
@@ -223,35 +224,263 @@ async function patchFor(s: ToolState): Promise<{ patch: string; located: boolean
     if (at >= 0 && current.indexOf(d.newText, at + 1) < 0) {
       for (let i = 0; i < at; i++) if (current.charCodeAt(i) === 10) start++;
       located = true;
+      atEof = at + d.newText.length === current.length;
     }
   } catch {}
-  return { patch: unifiedDiff(d.path, d.oldText, d.newText, start), located };
+  if (!located) atEof = (d.oldText === "" || d.oldText.endsWith("\n")) !== (d.newText === "" || d.newText.endsWith("\n"));
+  const patch = unifiedDiff(d.path, d.oldText, d.newText, start, DIFF_CONTEXT_LINES, atEof);
+  return patch ? { patch, located } : undefined;
 }
 
-function lines(text: string): string[] {
+const DIFF_CONTEXT_LINES = 4;
+const MYERS_MAX_EDIT_DISTANCE = 1024;
+
+type RawDiffOp = { type: "eq" | "del" | "ins"; text: string };
+type IndexedDiffOp = RawDiffOp & { oldIndex: number; newIndex: number };
+
+function linesWithEol(text: string): string[] {
   if (text === "") return [];
-  const out = text.split("\n");
-  if (out[out.length - 1] === "") out.pop();
+  const norm = text.replace(/\r\n/g, "\n");
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < norm.length; i++) {
+    if (norm.charCodeAt(i) === 10) {
+      out.push(norm.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < norm.length) out.push(norm.slice(start));
   return out;
 }
 
-/** Single-hunk diff of a snippet: shared leading/trailing lines become context. */
-export function unifiedDiff(file: string, oldText: string | null, newText: string, startLine = 1): string {
-  const a = oldText === null ? [] : lines(oldText);
-  const b = lines(newText);
+/** Longest increasing subsequence of unique common lines (patience anchors). */
+function uniqueLineAnchors(a: string[], b: string[]): { ai: number; bi: number }[] {
+  const aIndex = new Map<string, number>();
+  for (let i = 0; i < a.length; i++) {
+    const line = a[i];
+    aIndex.set(line, aIndex.has(line) ? -1 : i);
+  }
+  const bIndex = new Map<string, number>();
+  for (let i = 0; i < b.length; i++) {
+    const line = b[i];
+    if ((aIndex.get(line) ?? -1) < 0) continue;
+    bIndex.set(line, bIndex.has(line) ? -1 : i);
+  }
+  const pairs: { ai: number; bi: number }[] = [];
+  for (let i = 0; i < a.length; i++) {
+    const line = a[i];
+    if (aIndex.get(line) !== i) continue;
+    const bi = bIndex.get(line);
+    if (bi !== undefined && bi >= 0) pairs.push({ ai: i, bi });
+  }
+  if (pairs.length <= 1) return pairs;
+
+  const tailIdx: number[] = [];
+  const prev = new Int32Array(pairs.length).fill(-1);
+  for (let i = 0; i < pairs.length; i++) {
+    const bi = pairs[i].bi;
+    let lo = 0;
+    let hi = tailIdx.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pairs[tailIdx[mid]].bi < bi) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tailIdx[lo - 1];
+    tailIdx[lo] = i;
+  }
+  const anchors: { ai: number; bi: number }[] = [];
+  for (let cur = tailIdx[tailIdx.length - 1]; cur >= 0; cur = prev[cur]) anchors.push(pairs[cur]);
+  anchors.reverse();
+  return anchors;
+}
+
+/** Myers O((N+M)D) line diff on trimmed cores; splits via unique common anchors when edit distance exceeds the bound. */
+function diffLineSlice(a: string[], b: string[], depth: number, out: RawDiffOp[]): void {
   let pre = 0;
   while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
   let suf = 0;
   while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
-  const body = [
-    ...a.slice(0, pre).map((l) => " " + l),
-    ...a.slice(pre, a.length - suf).map((l) => "-" + l),
-    ...b.slice(pre, b.length - suf).map((l) => "+" + l),
-    ...a.slice(a.length - suf).map((l) => " " + l),
-  ];
-  const oldStart = oldText === null ? 0 : startLine;
-  const header = `--- ${oldText === null ? "/dev/null" : "a/" + file.replace(/^\//, "")}\n+++ b/${file.replace(/^\//, "")}\n`;
-  return `${header}@@ -${oldStart},${a.length} +${startLine},${b.length} @@\n${body.join("\n")}\n`;
+
+  for (let i = 0; i < pre; i++) out.push({ type: "eq", text: a[i] });
+
+  const aMid = pre === 0 && suf === 0 ? a : a.slice(pre, a.length - suf);
+  const bMid = pre === 0 && suf === 0 ? b : b.slice(pre, b.length - suf);
+  const n = aMid.length;
+  const m = bMid.length;
+
+  if (n === 0) {
+    for (let i = 0; i < m; i++) out.push({ type: "ins", text: bMid[i] });
+  } else if (m === 0) {
+    for (let i = 0; i < n; i++) out.push({ type: "del", text: aMid[i] });
+  } else {
+    const max = Math.min(n + m, MYERS_MAX_EDIT_DISTANCE);
+    const off = max;
+    const v = new Int32Array(2 * max + 1);
+    const trace: Int32Array[] = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= max; d++) {
+      for (let k = -d; k <= d; k += 2) {
+        let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])
+          ? v[off + k + 1]
+          : v[off + k - 1] + 1;
+        let y = x - k;
+        while (x < n && y < m && aMid[x] === bMid[y]) {
+          x++;
+          y++;
+        }
+        v[off + k] = x;
+        if (x >= n && y >= m) {
+          trace.push(v.slice(off - d, off + d + 1));
+          foundD = d;
+          break;
+        }
+      }
+      if (foundD >= 0) break;
+      trace.push(v.slice(off - d, off + d + 1));
+    }
+
+    if (foundD < 0) {
+      const anchors = depth > 0 ? uniqueLineAnchors(aMid, bMid) : [];
+      if (anchors.length > 0) {
+        let pa = 0;
+        let pb = 0;
+        for (const { ai, bi } of anchors) {
+          if (ai > pa || bi > pb) diffLineSlice(aMid.slice(pa, ai), bMid.slice(pb, bi), depth - 1, out);
+          out.push({ type: "eq", text: aMid[ai] });
+          pa = ai + 1;
+          pb = bi + 1;
+        }
+        if (pa < n || pb < m) diffLineSlice(aMid.slice(pa), bMid.slice(pb), depth - 1, out);
+      } else {
+        for (let i = 0; i < n; i++) out.push({ type: "del", text: aMid[i] });
+        for (let i = 0; i < m; i++) out.push({ type: "ins", text: bMid[i] });
+      }
+    } else {
+      const rev: RawDiffOp[] = [];
+      let x = n;
+      let y = m;
+      for (let d = foundD; d > 0; d--) {
+        const prev = trace[d - 1];
+        const prevOff = d - 1;
+        const k = x - y;
+        const prevK = k === -d || (k !== d && prev[prevOff + k - 1] < prev[prevOff + k + 1])
+          ? k + 1
+          : k - 1;
+        const prevX = prev[prevOff + prevK];
+        const prevY = prevX - prevK;
+        while (x > prevX && y > prevY) {
+          x--;
+          y--;
+          rev.push({ type: "eq", text: aMid[x] });
+        }
+        if (x > prevX) {
+          x--;
+          rev.push({ type: "del", text: aMid[x] });
+        } else if (y > prevY) {
+          y--;
+          rev.push({ type: "ins", text: bMid[y] });
+        }
+      }
+      while (x > 0 && y > 0) {
+        x--;
+        y--;
+        rev.push({ type: "eq", text: aMid[x] });
+      }
+      for (let i = rev.length - 1; i >= 0; i--) out.push(rev[i]);
+    }
+  }
+
+  for (let i = a.length - suf; i < a.length; i++) out.push({ type: "eq", text: a[i] });
+}
+
+function diffLineCore(a: string[], b: string[]): RawDiffOp[] {
+  const raw: RawDiffOp[] = [];
+  diffLineSlice(a, b, 4, raw);
+
+  // Order deletions before insertions inside each contiguous change run for standard unified hunks.
+  const ordered: RawDiffOp[] = [];
+  let dels: RawDiffOp[] = [];
+  let ins: RawDiffOp[] = [];
+  const flush = () => {
+    for (const op of dels) ordered.push(op);
+    for (const op of ins) ordered.push(op);
+    dels = [];
+    ins = [];
+  };
+  for (const op of raw) {
+    if (op.type === "del") dels.push(op);
+    else if (op.type === "ins") ins.push(op);
+    else {
+      flush();
+      ordered.push(op);
+    }
+  }
+  flush();
+  return ordered;
+}
+
+/** Multi-hunk unified diff with bounded context (4 lines, matching pi's built-in edit tool). */
+export function unifiedDiff(file: string, oldText: string | null, newText: string, startLine = 1, contextLines = DIFF_CONTEXT_LINES, atEof = true): string {
+  const a = oldText === null ? [] : linesWithEol(oldText);
+  const b = linesWithEol(newText);
+  const cleanFile = file.replace(/^\//, "");
+  const header = `--- ${oldText === null ? "/dev/null" : "a/" + cleanFile}\n+++ b/${cleanFile}\n`;
+
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+
+  const aMid = a.slice(pre, a.length - suf);
+  const bMid = b.slice(pre, b.length - suf);
+  if (aMid.length === 0 && bMid.length === 0) return "";
+
+  const leadCtx = Math.min(pre, contextLines);
+  const trailCtx = Math.min(suf, contextLines);
+  const rawOps: RawDiffOp[] = [];
+  for (let i = pre - leadCtx; i < pre; i++) rawOps.push({ type: "eq", text: a[i] });
+  for (const op of diffLineCore(aMid, bMid)) rawOps.push(op);
+  for (let i = a.length - suf; i < a.length - suf + trailCtx; i++) rawOps.push({ type: "eq", text: a[i] });
+
+  let oi = pre - leadCtx;
+  let ni = pre - leadCtx;
+  const ops: IndexedDiffOp[] = rawOps.map((op) => {
+    if (op.type === "eq") return { ...op, oldIndex: oi++, newIndex: ni++ };
+    if (op.type === "del") return { ...op, oldIndex: oi++, newIndex: ni };
+    return { ...op, oldIndex: oi, newIndex: ni++ };
+  });
+
+  const ranges: { start: number; end: number }[] = [];
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i].type === "eq") continue;
+    const start = Math.max(0, i - contextLines);
+    const end = Math.min(ops.length, i + contextLines + 1);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end) prev.end = end;
+    else ranges.push({ start, end });
+  }
+
+  const hunks = ranges.map(({ start, end }) => {
+    const slice = ops.slice(start, end);
+    let oldCount = 0;
+    let newCount = 0;
+    const body: string[] = [];
+    for (const op of slice) {
+      const hasNl = op.text.endsWith("\n");
+      const text = hasNl ? op.text.slice(0, -1) : op.text;
+      if (op.type === "eq") { oldCount++; newCount++; body.push(" " + text); }
+      else if (op.type === "del") { oldCount++; body.push("-" + text); }
+      else { newCount++; body.push("+" + text); }
+      if (!hasNl && atEof) body.push("\\ No newline at end of file");
+    }
+    const oldStart = oldCount === 0 ? startLine + slice[0].oldIndex - 1 : startLine + slice[0].oldIndex;
+    const newStart = newCount === 0 ? startLine + slice[0].newIndex - 1 : startLine + slice[0].newIndex;
+    return `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.join("\n")}`;
+  });
+
+  return `${header}${hunks.join("\n")}\n`;
 }
 
 /** ACP plan entries → markdown checklist. */

@@ -143,6 +143,72 @@ test("pi model defs: prices come from pi's built-in model with the same id, else
 test("unified diff of snippets keeps shared lines as context", () => {
   assert.equal(unifiedDiff("/w/a.txt", "a\nb\nc\n", "a\nB\nc\n", 10), "--- a/w/a.txt\n+++ b/w/a.txt\n@@ -10,3 +10,3 @@\n a\n-b\n+B\n c\n");
   assert.equal(unifiedDiff("/w/n.txt", null, "x\n"), "--- /dev/null\n+++ b/w/n.txt\n@@ -0,0 +1,1 @@\n+x\n");
+  assert.equal(unifiedDiff("/w/same.txt", "a\nb\n", "a\nb\n"), "");
+});
+
+test("unified diff trims long context to 4 lines and splits distant edits into separate hunks", () => {
+  const base = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`);
+  const next = [...base];
+  next[14] = "LINE 15";
+  next[39] = "LINE 40";
+  next.splice(40, 0, "EXTRA 41");
+  const patch = unifiedDiff("/w/big.ts", base.join("\n") + "\n", next.join("\n") + "\n", 1);
+  assert.equal(patch, [
+    "--- a/w/big.ts",
+    "+++ b/w/big.ts",
+    "@@ -11,9 +11,9 @@",
+    " line 11",
+    " line 12",
+    " line 13",
+    " line 14",
+    "-line 15",
+    "+LINE 15",
+    " line 16",
+    " line 17",
+    " line 18",
+    " line 19",
+    "@@ -36,9 +36,10 @@",
+    " line 36",
+    " line 37",
+    " line 38",
+    " line 39",
+    "-line 40",
+    "+LINE 40",
+    "+EXTRA 41",
+    " line 41",
+    " line 42",
+    " line 43",
+    " line 44",
+    "",
+  ].join("\n"));
+
+  // Adjacent edits within 8 unchanged lines merge into one hunk rather than overlapping context.
+  const close = [...base];
+  close[10] = "A";
+  close[18] = "B";
+  const merged = unifiedDiff("/w/close.ts", base.join("\n") + "\n", close.join("\n") + "\n", 1);
+  assert.equal((merged.match(/^@@ /gm) ?? []).length, 1);
+  assert.match(merged, /^@@ -7,17 \+7,17 @@/m);
+
+  // Trailing-newline-only edits and combined content + trailing-newline edits both emit no-newline markers.
+  const addNl = unifiedDiff("/w/nl.txt", "a\nb", "a\nb\n", 1);
+  assert.equal(addNl, "--- a/w/nl.txt\n+++ b/w/nl.txt\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n");
+  const dropNl = unifiedDiff("/w/nl.txt", "a\nb\n", "a\nb", 1);
+  assert.equal(dropNl, "--- a/w/nl.txt\n+++ b/w/nl.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n");
+  const bothChanged = unifiedDiff("/w/nl.txt", "a\nb", "A\nb\n", 1);
+  assert.equal(bothChanged, "--- a/w/nl.txt\n+++ b/w/nl.txt\n@@ -1,2 +1,2 @@\n-a\n-b\n\\ No newline at end of file\n+A\n+b\n");
+
+  // Large files whose total edit distance exceeds Myers' bound split via unique anchors instead of dumping the unchanged middle.
+  const largeOld = Array.from({ length: 10_000 }, (_, i) => `row-${i + 1}`);
+  const largeNew = [...largeOld];
+  for (let i = 0; i < 257; i++) {
+    largeNew[10 + i] = `top-new-${i}`;
+    largeNew[9_700 + i] = `bot-new-${i}`;
+  }
+  const largePatch = unifiedDiff("/w/huge.ts", largeOld.join("\n") + "\n", largeNew.join("\n") + "\n", 1);
+  assert.equal((largePatch.match(/^@@ /gm) ?? []).length, 2);
+  assert.ok(largePatch.length < 40_000, `expected compact patch, got ${largePatch.length} chars`);
+  assert.doesNotMatch(largePatch, /row-5000/);
 });
 
 test("edit diff: unique snippet gets real line numbers, ambiguous or empty does not", async () => {
@@ -158,6 +224,15 @@ test("edit diff: unique snippet gets real line numbers, ambiguous or empty does 
   assert.equal((await mirrorResult(dup)).details.agy.lineNumbersUnknown, true);
   const del = mergeToolUpdate(undefined, { toolCallId: "r", kind: "edit", status: "completed", content: [{ type: "diff", path: file, oldText: "x\n", newText: "" }] });
   assert.equal((await mirrorResult(del)).details.agy.lineNumbersUnknown, true);
+  // mid-file snippet without trailing newline must not claim EOF
+  fs.writeFileSync(file, "one\ntwo\nconst x = 4;\nfour\n");
+  const mid = await mirrorResult(mergeToolUpdate(undefined, { toolCallId: "m", kind: "edit", status: "completed", content: [{ type: "diff", path: file, oldText: "const x = 3;", newText: "const x = 4;" }] }));
+  assert.match(mid.details.patch, /@@ -3,1 \+3,1 @@\n-const x = 3;\n\+const x = 4;\n$/);
+  assert.doesNotMatch(mid.details.patch, /No newline at end of file/);
+  // snippet reaching EOF without trailing newline keeps the EOF marker
+  fs.writeFileSync(file, "one\nlast-new");
+  const eof = await mirrorResult(mergeToolUpdate(undefined, { toolCallId: "e", kind: "edit", status: "completed", content: [{ type: "diff", path: file, oldText: "last-old\n", newText: "last-new" }] }));
+  assert.match(eof.details.patch, /-last-old\n\+last-new\n\\ No newline at end of file\n$/);
   // over 1 MiB: not read for line numbers, the snippet diff still shows
   fs.writeFileSync(file, "y".repeat(1024 * 1024) + "\nunique line\n");
   const big = await mirrorResult(mergeToolUpdate(undefined, { toolCallId: "b", kind: "edit", status: "completed", content: [{ type: "diff", path: file, oldText: "old\n", newText: "unique line\n" }] }));
