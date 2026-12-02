@@ -31,6 +31,7 @@ try {
   console.log("answer:", lastText(session));
   assert.equal(fs.readFileSync(path.join(cwd, "notes.txt"), "utf8").trim(), "beta");
   assert.ok(calls.some((c: any) => c.name === "agy_bash"));
+  assert.ok(!frames().some((f) => f.dir === "in" && f.msg.method === "session/request_permission"), "agy handled tool permissions itself");
 
   step("image");
   const red = fs.readFileSync(new URL("../docs/research/probe/red.b64", import.meta.url), "utf8").trim();

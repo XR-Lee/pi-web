@@ -29,6 +29,7 @@ test("text + thinking stream; only the user's text reaches agy", async () => {
   assert.equal(isContextOverflow(a, 2000), false, "billed totals across agy's internal calls must not trip pi's silent-overflow check");
   assert.ok(Math.abs(a.usage.cost.total - (900 * 1 + 6000 * 0.1 + 34 * 10) / 1e6) < 1e-12, "cost uses the configured prices");
   const frames = env.frames();
+  assert.deepEqual(frames.find((f) => f.argv)?.argv, ["acp", "--dangerously-skip-permissions"]);
   const init = frames.find((f) => f.method === "initialize");
   assert.equal(init.params.clientInfo.name, "pi-agy-acp");
   assert.deepEqual(init.params.clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });

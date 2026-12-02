@@ -20,11 +20,11 @@ pi-web 内置的 provider：通过官方 Antigravity CLI 自带的 ACP 服务端
 
 以前在 `packages` 里装过 pi-agy-acp 的话，装着的那个优先，内置版不加载；把它从 `packages` 里删掉后再开启内置版。
 
-如果 agy 没有登录，在 pi 里执行 `/agy login`（走的是官方的 `agy acp --login` 流程），或者在终端里运行 `agy` 登录。
+如果 agy 没有登录，在 pi 里执行 `/agy login`（走官方的 `agy acp --login` 流程，不加 `--dangerously-skip-permissions`），或者在终端里运行 `agy` 登录。
 
 ## 用法
 
-- **权限**：完全放行，和 pi 一样没有审批，agy 会直接执行命令和修改文件，请只在你信任的目录里使用。agy 主动提问（让你在几个选项里挑一个）时会弹出选择框。
+- **权限**：共享 `agy acp` 默认加 `--dangerously-skip-permissions`，agy 可以直接执行命令和修改文件，请只在你信任的目录里使用。插件只有收到 ACP 请求才能干预：聊天权限自动确认，维护类请求或已按 Stop 的回合收到普通权限请求则拒绝；收到 `interaction_*` 提问才弹出选择框，真实 agy 不一定会上报提问。
 - **只读只是建议**：pi-web 的只读预设、side chat、只读的子代理靠 pi 的工具清单生效，对 agy 不起作用。这些场合插件会告诉 agy“本次请求不要改文件、不要运行会改动东西的命令”，但没有强制手段。
 - **工具卡片**：`agy_bash`（命令及输出）、`agy_edit` / `agy_write`（并排 diff）、`agy_read`、`agy_tool`、`agy_todo`（计划）。这些卡片只用来展示，pi 不会把这些操作再执行一遍。
 - **运行中发消息**：在 agy 工作时发的消息会立刻转给 agy。停止按钮会向 agy 发送 `session/cancel`。

@@ -413,7 +413,7 @@ export async function compactAgy(inst: Instance, want: { model?: string; piLevel
   throw new Error(stop === "refusal" ? QUOTA_MESSAGE : stop === "cancelled" ? "Cancelled" : `agy ended /compact with ${stop}`);
 }
 
-/** Requests outside the pi session (compaction, summaries): one-shot session, text only, tools denied. */
+/** Requests outside the pi session (compaction, summaries): one-shot session, text output only. */
 async function runEphemeral(rt: Runtime, model: Model<any>, messages: any[], options: SimpleStreamOptions, stream: AssistantMessageEventStream, cwd: string): Promise<void> {
   const writer = new Writer(stream, model);
   const signal = options.signal;
@@ -425,7 +425,7 @@ async function runEphemeral(rt: Runtime, model: Model<any>, messages: any[], opt
     const { history, inputs } = splitFresh(messages);
     const blocks = inputsToBlocks(inputs, { images: rt.supportsImages, history });
     const transcript = historyTranscript(history, REPLAY_MAX_CHARS, messages);
-    // text only by intent; permission requests are refused, but agy does not ask before every write
+    // The read-only note is advisory: agy handles tool permissions in its own process.
     const prompt: AcpBlock[] = [...[transcript, READ_ONLY_NOTE].filter(Boolean).map((text) => ({ type: "text" as const, text })), ...blocks];
     const payload = await applyPayloadHook(options, { sessionId: session.id, prompt }, model);
     if (signal?.aborted) return writer.fail("aborted", "Cancelled");

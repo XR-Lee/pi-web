@@ -14,6 +14,7 @@ const STATE = process.env.FAKE_STATE;
 const AUTH_FLAG = STATE ? `${STATE}.authed` : undefined;
 const AUTHED = process.env.FAKE_AUTH !== "0" || (!!AUTH_FLAG && fs.existsSync(AUTH_FLAG));
 const args = process.argv.slice(2);
+if (LOG) fs.appendFileSync(LOG, JSON.stringify({ argv: args }) + "\n");
 
 if (args.includes("--login")) {
   process.stdout.write("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=x\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n");

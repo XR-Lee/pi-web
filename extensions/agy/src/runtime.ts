@@ -257,7 +257,7 @@ export class Runtime {
       if (!command) throw new AgyMissingError();
       const proc = new AcpProcess({
         command,
-        args: ["acp", ...this.config.extraArgs],
+        args: ["acp", "--dangerously-skip-permissions", ...this.config.extraArgs],
         env: this.childEnv(),
         cwd: os.homedir(),
         debug: this.debug,
@@ -626,8 +626,7 @@ export class Runtime {
     }
     const options: any[] = Array.isArray(params.options) ? params.options : [];
     if (!isQuestion) {
-      // Full access, like pi itself. Maintenance (ephemeral) sessions never run tools,
-      // and nothing more runs once the user pressed Stop.
+      // Fallback for tool approvals that agy still forwards instead of handling itself.
       const pick = s.ephemeral || s.stopped
         ? options.find((o) => o.kind === "reject_once")
         : options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always");

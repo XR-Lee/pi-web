@@ -23,6 +23,7 @@ test("/agy login shows the URL, sends the pasted code, then works", async () => 
   await session.prompt("/agy login");
   const input = mock.calls.find((c) => c.method === "input");
   assert.match(input!.args[0], /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?client_id=fake/);
+  assert.deepEqual(env.frames().find((f) => f.argv?.includes("--login"))?.argv, ["acp", "--login"]);
   assert.ok(env.frames().some((f) => f.login === "good-code"));
   assert.ok(mock.calls.some((c) => c.method === "notify" && /Signed in/.test(c.args[0])), JSON.stringify(mock.calls));
   await session.prompt("hello again");
