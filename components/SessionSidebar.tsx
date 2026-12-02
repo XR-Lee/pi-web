@@ -2897,10 +2897,10 @@ export function SessionItem({
           </button>
 
           <div className="session-row-meta" style={{ alignItems: "center", justifyContent: "flex-end", flexShrink: 1, minWidth: 0, color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>
-            {!needsYou && projectLabel && <span className="session-row-project">{projectLabel}</span>}
+            {projectLabel && <span className="session-row-project fade-clip">{projectLabel}</span>}
             {/* A worktree is the branch glyph right before the time, as Cursor places it (branch in the
-                tooltip), standing in for the project separator, close to the time. */}
-            {worktree ?? (!needsYou && projectLabel && "\u00a0·\u00a0")}
+                tooltip), close to the time. */}
+            {worktree}
             <span className="session-row-time" title={needsYou ? undefined : session.modified}>
               {needsYou ? <SessionStatusWord status={needsYou} /> : formatCompactRelativeTime(session.modified, locale)}
             </span>

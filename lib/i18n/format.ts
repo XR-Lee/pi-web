@@ -47,13 +47,13 @@ export function translateMessage(
 export function formatCompactRelativeTime(date: Date | string, locale: Locale, now = new Date()): string {
   const target = date instanceof Date ? date : new Date(date);
   const minutes = Math.max(0, Math.floor((now.getTime() - target.getTime()) / 60_000));
-  const chinese = locale.startsWith("zh");
-  if (minutes < 1) return chinese ? "刚刚" : "now";
-  if (minutes < 60) return chinese ? `${minutes}分钟` : `${minutes}m`;
+  // Short units in every language: list rows keep one narrow time column ("38分钟" beside "1h" did not).
+  if (minutes < 1) return locale.startsWith("zh") ? "刚刚" : "now";
+  if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return chinese ? `${hours}小时` : `${hours}h`;
+  if (hours < 24) return `${hours}h`;
   const days = Math.floor(hours / 24);
-  return chinese ? `${days}天` : `${days}d`;
+  return days < 7 ? `${days}d` : `${Math.floor(days / 7)}w`;
 }
 
 export function formatRelativeTime(date: Date | string, locale: Locale, now = new Date()): string {

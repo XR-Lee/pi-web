@@ -1354,11 +1354,11 @@ div:first-child > .notes-group {
   padding-inline: 0;
 }
 
-/* The time hugs its glyph (Cursor): a narrow tabular column keeps "4h"/"23h"/"1d" rows aligned,
-   and longer words ("Waiting", "59分钟") widen their own row instead of padding every row. */
+/* The time hugs its glyph (Cursor): short units in every language ("刚刚", "4m", "23h", "2w") fill one
+   narrow right-aligned column, and longer words ("Waiting") widen their own row instead of padding every row. */
 .session-row-time {
   flex: none;
-  min-width: 3ch;
+  min-width: 22px;
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1371,14 +1371,20 @@ div:first-child > .notes-group {
   color: var(--text-dim);
 }
 
-/* Another project's name before a row's time: it gives way before the title does. */
+/* Another project's name before a row's time, one quiet group with it (same tier, a 6px gap, no
+   separator). It gives way before the title does, and a long name fades out instead of an ellipsis. */
 .session-row-project {
   flex: 0 1 auto;
-  max-width: 96px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 70px;
+}
+.session-row-project + .session-row-time {
+  margin-left: 6px;
+}
+@supports (animation-timeline: scroll(self inline)) {
+  /* A 10px fade (fade-clip's is 24px) keeps short names readable; --title-fade is 0 unless it overflows. */
+  .session-row-project.fade-clip {
+    mask-image: linear-gradient(to right, #000 calc(100% - var(--title-fade) * 10 / 24), transparent);
+  }
 }
 
 
