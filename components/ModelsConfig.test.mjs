@@ -322,6 +322,7 @@ test("add-model search matches provider ids and qualified refs, retaining order"
     [" RELAY-A ", [catalog[0]]], [" Relay-A/VENDOR ", [catalog[0]]],
     ["anthropic/claude", [catalog[2]]], ["vendor/model", catalog.slice(0, 2)],
     ["FRIENDLY", catalog.slice(0, 2)], ["claude", [catalog[2]]],
+    ["relay-a friendly", [catalog[0]]], ["anthropic test", [catalog[2]]],
     ["  ", catalog], ["missing", []],
   ]) assert.deepEqual(filter(catalog, query, modelPickerRef), expected);
 });

@@ -342,3 +342,47 @@ test("read-only file-index, status and diff never execute a repository fsmonitor
   assert.equal((await diffRequest(root, file)).status, 200);
   assert.equal(fs.existsSync(marker), false);
 });
+
+test("file-index keeps clean git repos non-truncated, deduplicates directory symlinks, and searches gitignored files", async () => {
+  const root = fixture();
+  git(root, "init", "--quiet");
+  fs.mkdirSync(path.join(root, "src"));
+  fs.writeFileSync(path.join(root, "src", "app.ts"), "export {};\n");
+  git(root, "add", ".");
+
+  const clean = await (await request(index, "/api/file-index", { cwd: root, version: "v1" })).json();
+  assert.equal(clean.clientTruncated, false);
+  assert.deepEqual(clean.files, ["src/app.ts"]);
+
+  // Add a gitignored directory with an html report and an internal directory symlink.
+  fs.writeFileSync(path.join(root, ".gitignore"), "data/\n");
+  fs.mkdirSync(path.join(root, "data"), { recursive: true });
+  fs.writeFileSync(path.join(root, "data", "report.html"), "<h1>ok</h1>\n");
+  link(path.join(root, "src"), path.join(root, "src-link"));
+  link(path.join(root, "src"), path.join(root, "src-link-2"));
+  git(root, "add", ".gitignore", "src-link", "src-link-2");
+
+  const withIgnored = await (await request(index, "/api/file-index", { cwd: root, version: "v2" })).json();
+  assert.equal(withIgnored.clientTruncated, true);
+
+  const htmlHits = await (await request(index, "/api/file-index", { cwd: root, q: "html", version: "v2" })).json();
+  assert.deepEqual(htmlHits.matches.map((m) => m.path), ["data/report.html"]);
+
+  const linkHits = await (await request(index, "/api/file-index", { cwd: root, q: "src-link", version: "v2" })).json();
+  assert.deepEqual(
+    linkHits.matches.filter((m) => m.path === "src-link" || m.path === "src-link-2"),
+    [{ path: "src-link", isDir: true }, { path: "src-link-2", isDir: true }],
+  );
+  const fileOnlyHits = await (await request(index, "/api/file-index", { cwd: root, q: "src-link", kind: "file", version: "v2" })).json();
+  assert.ok(!fileOnlyHits.matches.some((m) => m.path === "src-link" || m.path === "src-link-2"));
+
+  // True non-git workspace with an empty directory marks clientTruncated so @ search finds the empty dir.
+  const nonGit = fs.mkdtempSync(path.join(base, "non-git-"));
+  allowFileRoot(nonGit);
+  fs.mkdirSync(path.join(nonGit, "empty-dir"));
+  fs.writeFileSync(path.join(nonGit, "readme.md"), "hi\n");
+  const nonGitPlain = await (await request(index, "/api/file-index", { cwd: nonGit })).json();
+  assert.equal(nonGitPlain.clientTruncated, true);
+  const nonGitSearch = await (await request(index, "/api/file-index", { cwd: nonGit, q: "empty-dir" })).json();
+  assert.deepEqual(nonGitSearch.matches, [{ path: "empty-dir", isDir: true }]);
+});

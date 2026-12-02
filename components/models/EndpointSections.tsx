@@ -117,9 +117,12 @@ export function ModelDiscovery({ providerId, provider, onAddModels, onClose }: {
   const existingModelIds = new Set((provider.models ?? []).map((model) => model.id));
   const discoveredModels = discoveryState.phase === "success" ? discoveryState.models : [];
   const normalizedDiscoveryQuery = discoveryQuery.trim().toLocaleLowerCase();
-  const filteredDiscoveredModels = discoveredModels.filter((model) => !normalizedDiscoveryQuery
-    || model.id.toLocaleLowerCase().includes(normalizedDiscoveryQuery)
-    || model.name?.toLocaleLowerCase().includes(normalizedDiscoveryQuery));
+  const discoveryTerms = normalizedDiscoveryQuery.split(/\s+/).filter(Boolean);
+  const filteredDiscoveredModels = discoveredModels.filter((model) => {
+    if (discoveryTerms.length === 0) return true;
+    const haystack = `${model.id} ${model.name ?? ""}`.toLocaleLowerCase();
+    return discoveryTerms.every((term) => haystack.includes(term));
+  });
   const shownDiscoveredModels = filteredDiscoveredModels.slice(0, 300);
   const selectableShownIds = shownDiscoveredModels
     .filter((model) => !existingModelIds.has(model.id))

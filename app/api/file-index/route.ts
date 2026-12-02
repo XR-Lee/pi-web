@@ -9,36 +9,42 @@ import {
   isFilePathAllowed,
   isWindowsAbsolutePath,
 } from "@/lib/file-access";
+import { resolveDirentIsDirectory } from "@/lib/file-dirent";
+import { isIgnoredEntryName } from "@/lib/file-ignore";
 import { projectGitEnvironment } from "@/lib/host-environment";
-import { buildEntriesFromFiles, filterFileEntries, type FileIndexEntry } from "@/lib/file-fuzzy";
+import {
+  AT_RESULT_LIMIT,
+  buildEntriesFromFiles,
+  filterFileEntries,
+  type FileIndexEntry,
+} from "@/lib/file-fuzzy";
 
 const execFileAsync = promisify(execFile);
-
-// Same skip lists as /api/files — only used for the non-git readdir fallback.
-// Git-tracked repos rely on .gitignore instead (matches the TUI's fd behavior).
-const IGNORED_NAMES = new Set([
-  "node_modules", ".git", ".next", "dist", "build", "__pycache__",
-  ".turbo", ".cache", "coverage", ".pytest_cache", ".mypy_cache",
-  "target", "vendor", ".DS_Store",
-]);
-
-const IGNORED_SUFFIXES = [".pyc"];
 
 /** Cap on the plain (no-query) response used as the client-side index */
 const MAX_FILES = 5000;
 /** Hard caps on the full in-memory listing that ?q= searches against */
 const GIT_HARD_CAP = 200_000;
 const WALK_HARD_CAP = 50_000;
-const MAX_WALK_DEPTH = 8;
+const MAX_WALK_DEPTH = 12;
+const WALK_BATCH_SIZE = 32;
+const WALK_TIME_BUDGET_MS = 1000;
 const MAX_QUERY_LENGTH = 500;
+const MAX_RESULT_LIMIT = 500;
 const CACHE_TTL_MS = 10_000;
 const CACHE_MAX_ENTRIES = 20;
 
 interface FileListing {
-  /** Full listing up to the hard cap (not the client cap) */
+  /** Full file listing up to the hard cap (non-ignored files first in git repos) */
   files: string[];
-  /** True when even the hard cap was exceeded */
+  /** Directories discovered during walk (includes empty directories and linked dirs) */
+  dirs: string[];
+  /** Paths hidden by .gitignore (still visible in the file explorer) */
+  ignored?: Set<string>;
+  /** True when any file/time cap truncated the listing */
   hardTruncated: boolean;
+  /** True when the plain `files.slice(0, MAX_FILES)` response omits dirs or ignored flags */
+  clientIncomplete: boolean;
 }
 
 interface CacheEntry {
@@ -62,7 +68,15 @@ function getIndexCache(): Map<string, CacheEntry> {
   return globalThis.__piFileIndexCache;
 }
 
-async function listWithGit(cwd: string): Promise<FileListing | null> {
+function addAncestorDirs(filePath: string, into: Set<string>): void {
+  let idx = filePath.indexOf("/");
+  while (idx !== -1) {
+    into.add(filePath.slice(0, idx));
+    idx = filePath.indexOf("/", idx + 1);
+  }
+}
+
+async function listWithGit(cwd: string): Promise<{ files: string[]; hardTruncated: boolean } | null> {
   try {
     const { stdout } = await execFileAsync(
       "git",
@@ -75,48 +89,139 @@ async function listWithGit(cwd: string): Promise<FileListing | null> {
     }
     return { files: all, hardTruncated: false };
   } catch {
-    // Not a git repo (or git unavailable) — caller falls back to readdir walk.
     return null;
   }
 }
 
-function listWithWalk(cwd: string): FileListing {
+async function listWithWalk(cwd: string, rootStat: fs.Stats, allowedRoots: Set<string>): Promise<{ files: string[]; dirs: string[]; hardTruncated: boolean }> {
   const files: string[] = [];
-  // BFS so shallow files win when the cap truncates the listing.
-  const queue: Array<{ abs: string; rel: string; depth: number }> = [{ abs: cwd, rel: "", depth: 0 }];
-  while (queue.length > 0) {
-    const { abs, rel, depth } = queue.shift()!;
-    let dirents: fs.Dirent[];
-    try {
-      dirents = fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const d of dirents) {
-      if (IGNORED_NAMES.has(d.name) || IGNORED_SUFFIXES.some((s) => d.name.endsWith(s))) continue;
-      const childRel = rel ? `${rel}/${d.name}` : d.name;
-      if (d.isDirectory()) {
-        if (depth + 1 <= MAX_WALK_DEPTH) {
-          queue.push({ abs: path.join(abs, d.name), rel: childRel, depth: depth + 1 });
+  const dirs: string[] = [];
+  const visitedDirs = new Set<string>([`${rootStat.dev}:${rootStat.ino}`]);
+  const deadline = Date.now() + WALK_TIME_BUDGET_MS;
+  // BFS so shallow files win when a cap truncates the listing.
+  let frontier: Array<{ abs: string; rel: string; depth: number }> = [{ abs: cwd, rel: "", depth: 0 }];
+
+  while (frontier.length > 0) {
+    if (Date.now() >= deadline) return { files, dirs, hardTruncated: true };
+    const batch = frontier.slice(0, WALK_BATCH_SIZE);
+    frontier = frontier.slice(WALK_BATCH_SIZE);
+    const listings = await Promise.all(
+      batch.map((item) => fs.promises.readdir(item.abs, { withFileTypes: true }).catch(() => null)),
+    );
+    for (let i = 0; i < batch.length; i++) {
+      const dirents = listings[i];
+      if (!dirents) continue;
+      const { abs, rel, depth } = batch[i];
+      for (const d of dirents) {
+        if (isIgnoredEntryName(d.name)) continue;
+        const childAbs = path.join(abs, d.name);
+        const isSymlink = d.isSymbolicLink();
+        if (isSymlink && !isExistingFilePathAllowed(childAbs, allowedRoots)) continue;
+        const isDir = resolveDirentIsDirectory(d, childAbs);
+        if (isDir === null) continue;
+        const childRel = rel ? `${rel}/${d.name}` : d.name;
+        if (isDir) {
+          let shouldDescend = depth + 1 <= MAX_WALK_DEPTH;
+          if (isSymlink) {
+            let linkStat: fs.Stats;
+            try { linkStat = fs.statSync(childAbs); } catch { continue; }
+            const key = `${linkStat.dev}:${linkStat.ino}`;
+            if (visitedDirs.has(key)) shouldDescend = false;
+            else visitedDirs.add(key);
+          }
+          dirs.push(childRel);
+          if (shouldDescend) {
+            frontier.push({ abs: childAbs, rel: childRel, depth: depth + 1 });
+          }
+        } else {
+          if (files.length >= WALK_HARD_CAP) {
+            return { files, dirs, hardTruncated: true };
+          }
+          files.push(childRel);
         }
-      } else if (d.isFile()) {
-        if (files.length >= WALK_HARD_CAP) {
-          return { files, hardTruncated: true };
-        }
-        files.push(childRel);
       }
     }
   }
-  return { files, hardTruncated: false };
+  return { files, dirs, hardTruncated: false };
 }
 
-// GET /api/file-index?cwd=/abs/path[&q=query]
+function hasStandaloneDirs(clientFiles: readonly string[], walkDirs: readonly string[]): boolean {
+  if (walkDirs.length === 0) return false;
+  const derived = new Set<string>();
+  for (const f of clientFiles) addAncestorDirs(f, derived);
+  return walkDirs.some((d) => !derived.has(d));
+}
+
+async function buildFileListing(cwd: string, rootStat: fs.Stats, allowedRoots: Set<string>): Promise<FileListing> {
+  const [gitListing, walkListing] = await Promise.all([
+    listWithGit(cwd),
+    listWithWalk(cwd, rootStat, allowedRoots),
+  ]);
+  if (!gitListing) {
+    const clientFiles = walkListing.files.slice(0, MAX_FILES);
+    return {
+      ...walkListing,
+      clientIncomplete: walkListing.files.length > MAX_FILES || hasStandaloneDirs(clientFiles, walkListing.dirs),
+    };
+  }
+
+  // Directory symlinks appear in git ls-files as files; keep the walked directory kind authoritative.
+  const walkDirSet = new Set(walkListing.dirs);
+  const unignoredFiles = new Set<string>();
+  const unignoredDirs = new Set<string>();
+  const files: string[] = [];
+  for (const f of gitListing.files) {
+    if (walkDirSet.has(f)) {
+      unignoredDirs.add(f);
+      addAncestorDirs(f, unignoredDirs);
+      continue;
+    }
+    unignoredFiles.add(f);
+    addAncestorDirs(f, unignoredDirs);
+    files.push(f);
+  }
+
+  const ignored = new Set<string>();
+  let capped = gitListing.hardTruncated || walkListing.hardTruncated;
+  for (const f of walkListing.files) {
+    if (unignoredFiles.has(f) || walkDirSet.has(f)) continue;
+    if (files.length >= GIT_HARD_CAP) {
+      capped = true;
+      break;
+    }
+    files.push(f);
+    ignored.add(f);
+  }
+  for (const d of walkListing.dirs) {
+    if (!unignoredDirs.has(d)) ignored.add(d);
+  }
+
+  const clientFiles = files.slice(0, MAX_FILES);
+  const clientIncomplete = files.length > MAX_FILES
+    || ignored.size > 0
+    || hasStandaloneDirs(clientFiles, walkListing.dirs);
+
+  return {
+    files,
+    dirs: walkListing.dirs,
+    ...(ignored.size > 0 ? { ignored } : {}),
+    hardTruncated: capped,
+    clientIncomplete,
+  };
+}
+
+function parseLimit(raw: string | null): number {
+  if (!raw) return AT_RESULT_LIMIT;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) return AT_RESULT_LIMIT;
+  return Math.min(MAX_RESULT_LIMIT, Math.trunc(parsed));
+}
+
+// GET /api/file-index?cwd=/abs/path[&q=query][&kind=file][&limit=N]
 // Without q: { files: string[] (relative to cwd, capped at MAX_FILES),
-// clientTruncated: boolean, serverHardTruncated: boolean } — the client-side
-// index and the completeness of the server listing.
-// With q: { matches: { path, isDir }[] } — ranked against the FULL listing so
-// repos larger than MAX_FILES still find deep files (cap applied after
-// matching, like the TUI passing the query to fd).
+// clientTruncated: boolean, serverHardTruncated: boolean }.
+// With q: { matches: { path, isDir }[] } — ranked against the full listing
+// (git-tracked/unignored files plus visible gitignored files such as data/).
 // Guarded by the same allow-list as /api/files.
 export async function GET(req: NextRequest) {
   try {
@@ -126,6 +231,7 @@ export async function GET(req: NextRequest) {
     }
     const query = req.nextUrl.searchParams.get("q")?.slice(0, MAX_QUERY_LENGTH) ?? "";
     const kind = req.nextUrl.searchParams.get("kind");
+    const limit = parseLimit(req.nextUrl.searchParams.get("limit"));
     const version = req.nextUrl.searchParams.get("version") ?? "";
 
     const allowedRoots = await getAllowedFileRoots();
@@ -150,7 +256,7 @@ export async function GET(req: NextRequest) {
     const now = Date.now();
     let cached = cache.get(cwd);
     if (!cached || cached.expiresAt <= now || (version && cached.version !== version)) {
-      const listing = (await listWithGit(cwd)) ?? listWithWalk(cwd);
+      const listing = await buildFileListing(cwd, stat, allowedRoots);
       for (const [key, entry] of cache) {
         if (entry.expiresAt <= now) cache.delete(key);
       }
@@ -160,19 +266,23 @@ export async function GET(req: NextRequest) {
     }
 
     if (query) {
+      const { listing } = cached;
       if (kind === "file") {
-        cached.fileEntries ??= cached.listing.files.map((filePath) => ({ path: filePath, isDir: false }));
-        return NextResponse.json({ matches: filterFileEntries(cached.fileEntries, query) });
+        cached.fileEntries ??= listing.files.map((filePath) => (
+          listing.ignored?.has(filePath)
+            ? { path: filePath, isDir: false, ignored: true }
+            : { path: filePath, isDir: false }
+        ));
+        return NextResponse.json({ matches: filterFileEntries(cached.fileEntries, query, limit) });
       }
-      cached.entries ??= buildEntriesFromFiles(cached.listing.files);
-      return NextResponse.json({ matches: filterFileEntries(cached.entries, query) });
+      cached.entries ??= buildEntriesFromFiles(listing.files, listing.dirs, listing.ignored);
+      return NextResponse.json({ matches: filterFileEntries(cached.entries, query, limit) });
     }
 
-    const { files, hardTruncated } = cached.listing;
-    const clientTruncated = files.length > MAX_FILES;
+    const { files, hardTruncated, clientIncomplete } = cached.listing;
     return NextResponse.json({
       files: files.slice(0, MAX_FILES),
-      clientTruncated,
+      clientTruncated: clientIncomplete,
       serverHardTruncated: hardTruncated,
     });
   } catch (error) {

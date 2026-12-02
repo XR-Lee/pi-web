@@ -1,6 +1,7 @@
-// Pure helpers for the chat input's @ file autocomplete. Mirrors the pi TUI's
-// behavior: @ triggers at line start or after whitespace, entries are ranked
-// with the TUI's scoreEntry ladder, and completions insert "@relative/path ".
+// Pure helpers for @ file autocomplete and the file explorer's search.
+// @ triggers at line start or after whitespace, entries are ranked by
+// exact / stem / prefix / extension / word-boundary / substring / bounded
+// word-start abbreviation, and completions insert "@relative/path ".
 
 export interface AtQueryMatch {
   /** Index of the "@" character in the text */
@@ -15,6 +16,8 @@ export interface FileIndexEntry {
   /** Path relative to the session cwd, "/"-separated, no trailing slash */
   path: string;
   isDir: boolean;
+  /** True when hidden from git's standard listing (.gitignore) but visible in Files */
+  ignored?: boolean;
 }
 
 /**
@@ -46,76 +49,206 @@ export function extractAtQuery(textBeforeCursor: string): AtQueryMatch | null {
 function pathDepth(p: string): number {
   let depth = 0;
   for (let i = 0; i < p.length; i++) {
-    if (p[i] === "/") depth++;
+    if (p.charCodeAt(i) === 47) depth++;
   }
   return depth;
 }
 
 /**
  * Build the entry list from the server's flat file list, deriving directory
- * entries from file paths (the index API only returns files). Base order is
- * shallow-first then alphabetical, which is what an empty @ query shows.
+ * entries from file paths (plus optional empty directories). Base order puts
+ * non-ignored entries first, then shallow-first and alphabetical.
  */
-export function buildEntriesFromFiles(files: string[]): FileIndexEntry[] {
-  const dirs = new Set<string>();
-  for (const f of files) {
-    let idx = f.indexOf("/");
+export function buildEntriesFromFiles(
+  files: string[],
+  extraDirs?: readonly string[],
+  ignoredPaths?: ReadonlySet<string>,
+): FileIndexEntry[] {
+  // Value is true while every path seen under this directory is git-ignored.
+  const dirs = new Map<string, boolean>();
+  const addAncestors = (p: string, isIgnored: boolean) => {
+    let idx = p.indexOf("/");
     while (idx !== -1) {
-      dirs.add(f.slice(0, idx));
-      idx = f.indexOf("/", idx + 1);
+      const dir = p.slice(0, idx);
+      const prev = dirs.get(dir);
+      if (prev === undefined) dirs.set(dir, isIgnored);
+      else if (prev && !isIgnored) dirs.set(dir, false);
+      idx = p.indexOf("/", idx + 1);
+    }
+  };
+  for (const f of files) {
+    if (!f) continue;
+    addAncestors(f, ignoredPaths?.has(f) === true);
+  }
+  if (extraDirs) {
+    for (const d of extraDirs) {
+      if (!d) continue;
+      const isIgnored = ignoredPaths?.has(d) === true;
+      addAncestors(d, isIgnored);
+      const prev = dirs.get(d);
+      if (prev === undefined) dirs.set(d, isIgnored);
+      else if (prev && !isIgnored) dirs.set(d, false);
     }
   }
   const entries: FileIndexEntry[] = [];
-  for (const d of dirs) entries.push({ path: d, isDir: true });
+  for (const [d, isIgnored] of dirs) {
+    entries.push(isIgnored ? { path: d, isDir: true, ignored: true } : { path: d, isDir: true });
+  }
   for (const f of files) {
     if (!f) continue;
-    entries.push({ path: f, isDir: false });
+    const isIgnored = ignoredPaths?.has(f) === true;
+    entries.push(isIgnored ? { path: f, isDir: false, ignored: true } : { path: f, isDir: false });
   }
-  entries.sort((a, b) => pathDepth(a.path) - pathDepth(b.path) || a.path.localeCompare(b.path));
+  entries.sort((a, b) => (a.ignored ? 1 : 0) - (b.ignored ? 1 : 0)
+    || pathDepth(a.path) - pathDepth(b.path)
+    || a.path.localeCompare(b.path));
   return entries;
 }
 
-function isSubsequence(needle: string, haystack: string): boolean {
-  if (!needle) return true;
-  let i = 0;
-  for (let j = 0; j < haystack.length && i < needle.length; j++) {
-    if (haystack[j] === needle[i]) i++;
+function isWordStart(raw: string, i: number): boolean {
+  if (i === 0) return true;
+  const prev = raw.charCodeAt(i - 1);
+  if (prev === 47 || prev === 45 || prev === 95 || prev === 46 || prev === 32) return true;
+  const cur = raw.charCodeAt(i);
+  // CamelCase boundary: chatInput -> I, or HTMLPreview -> P.
+  if (cur >= 65 && cur <= 90) {
+    if (prev >= 97 && prev <= 122) return true;
+    if (i + 1 < raw.length) {
+      const next = raw.charCodeAt(i + 1);
+      if (next >= 97 && next <= 122) return true;
+    }
   }
-  return i === needle.length;
+  return false;
 }
 
+function hasWordBoundarySubstring(raw: string, lower: string, needle: string): boolean {
+  let idx = lower.indexOf(needle);
+  while (idx !== -1) {
+    if (isWordStart(raw, idx)) return true;
+    idx = lower.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
+// Reused scratch buffers avoid per-entry allocations on common query lengths.
+let dpMatched = new Uint8Array(64);
+let dpJust = new Uint8Array(64);
+
 /**
- * TUI scoreEntry ladder (exact 100 / prefix 80 / substring 50 / path substring
- * 30, directories +10) plus a low-weight subsequence fallback so genuinely
- * fuzzy queries like "chinp" still find components/ChatInput.tsx.
- *
- * Queries containing "/" are ranked against the full relative path instead of
- * the basename — this is what makes drill-down work: after inserting "@src/",
- * the query "src/" prefix-matches every entry inside src/ (and excludes the
- * src directory itself, since "src" does not start with "src/").
+ * Subsequence match where every non-contiguous jump must land on a word start
+ * in `rawHay`. Keeps abbreviations like "chinp" -> "ChatInput.tsx" while
+ * rejecting random letter scatter like "html" -> "AppShell.terminal.test.mjs".
  */
-function scoreEntry(entry: FileIndexEntry, lowerQuery: string): number {
-  const lowerPath = entry.path.toLowerCase();
-  let score = 0;
-  if (lowerQuery.includes("/")) {
-    if (lowerPath === lowerQuery) score = 100;
-    else if (lowerPath.startsWith(lowerQuery)) score = 80;
-    else if (lowerPath.includes(lowerQuery)) score = 50;
-    else if (isSubsequence(lowerQuery, lowerPath)) score = 10;
+function boundarySubsequence(needle: string, lowerHay: string, rawHay: string): boolean {
+  const n = needle.length;
+  const m = lowerHay.length;
+  if (n === 0) return true;
+  if (n > m) return false;
+  if (n + 1 > dpMatched.length) {
+    dpMatched = new Uint8Array(n + 1);
+    dpJust = new Uint8Array(n + 1);
   } else {
-    const slash = lowerPath.lastIndexOf("/");
-    const lowerName = slash === -1 ? lowerPath : lowerPath.slice(slash + 1);
-    if (lowerName === lowerQuery) score = 100;
-    else if (lowerName.startsWith(lowerQuery)) score = 80;
-    else if (lowerName.includes(lowerQuery)) score = 50;
-    else if (lowerPath.includes(lowerQuery)) score = 30;
-    else if (isSubsequence(lowerQuery, lowerPath)) score = 10;
+    dpMatched.fill(0, 0, n + 1);
+    dpJust.fill(0, 0, n + 1);
+  }
+  dpMatched[0] = 1;
+  for (let j = 0; j < m; j++) {
+    const ch = lowerHay.charCodeAt(j);
+    const ws = isWordStart(rawHay, j);
+    for (let i = n; i >= 1; i--) {
+      if (ch === needle.charCodeAt(i - 1) && (dpJust[i - 1] === 1 || (ws && dpMatched[i - 1] === 1))) {
+        dpJust[i] = 1;
+        dpMatched[i] = 1;
+      } else {
+        dpJust[i] = 0;
+      }
+    }
+    dpJust[0] = 0;
+  }
+  return dpMatched[n] === 1;
+}
+
+function matchPathSegments(rawPath: string, lowerPath: string, lowerToken: string): boolean {
+  // Trailing "/" means drill-down into that exact directory prefix, never fuzzy.
+  if (lowerToken.endsWith("/")) return false;
+  const qParts = lowerToken.split("/").filter(Boolean);
+  if (qParts.length === 0) return false;
+  const rawParts = rawPath.split("/");
+  const lowerParts = lowerPath.split("/");
+  if (qParts.length > lowerParts.length) return false;
+  let pIdx = 0;
+  for (let qIdx = 0; qIdx < qParts.length; qIdx++) {
+    const q = qParts[qIdx];
+    let found = false;
+    while (pIdx < lowerParts.length) {
+      const lp = lowerParts[pIdx];
+      const rp = rawParts[pIdx];
+      pIdx++;
+      if (lp.includes(q) || (q.length >= 2 && boundarySubsequence(q, lp, rp))) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+function scoreSingleToken(entry: FileIndexEntry, lowerPath: string, token: string): number {
+  if (token.includes("/")) {
+    if (lowerPath === token) return 100;
+    if (lowerPath.startsWith(token)) return 85;
+    if (lowerPath.includes(token)) return 55;
+    if (matchPathSegments(entry.path, lowerPath, token)) return 25;
+    return 0;
+  }
+
+  const slash = lowerPath.lastIndexOf("/");
+  const lowerName = slash === -1 ? lowerPath : lowerPath.slice(slash + 1);
+  const rawName = slash === -1 ? entry.path : entry.path.slice(slash + 1);
+  if (lowerName === token) return 100;
+
+  const dot = lowerName.lastIndexOf(".");
+  if (!entry.isDir && dot > 0 && lowerName.slice(0, dot) === token) return 95;
+  if (lowerName.startsWith(token)) return 85;
+  if (
+    !entry.isDir
+    && dot > 0
+    && (lowerName.slice(dot + 1) === token || (token.charCodeAt(0) === 46 && lowerName.endsWith(token)))
+  ) {
+    return 75;
+  }
+  if (hasWordBoundarySubstring(rawName, lowerName, token)) return 65;
+  if (lowerName.includes(token)) return 55;
+  if (slash !== -1) {
+    const dirPath = lowerPath.slice(0, slash);
+    if (dirPath === token || dirPath.startsWith(token) || dirPath.includes(`/${token}`)) return 40;
+    if (dirPath.includes(token)) return 35;
+  }
+  if (token.length >= 2 && boundarySubsequence(token, lowerName, rawName)) return 25;
+  return 0;
+}
+
+function scoreEntry(entry: FileIndexEntry, lowerQuery: string, tokens: readonly string[]): number {
+  const lowerPath = entry.path.toLowerCase();
+  let score = scoreSingleToken(entry, lowerPath, lowerQuery);
+  if (score === 0 && tokens.length > 1) {
+    let sum = 0;
+    let max = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const s = scoreSingleToken(entry, lowerPath, tokens[i]);
+      if (s === 0) return 0;
+      sum += s;
+      if (s > max) max = s;
+    }
+    score = Math.round((max + sum / tokens.length) / 2);
   }
   if (entry.isDir && score > 0) score += 10;
   return score;
 }
 
 export const AT_RESULT_LIMIT = 20;
+export const EXPLORER_RESULT_LIMIT = 200;
 
 export function filterFileEntries(
   entries: FileIndexEntry[],
@@ -124,10 +257,17 @@ export function filterFileEntries(
 ): FileIndexEntry[] {
   const lowerQuery = query.toLowerCase();
   if (!lowerQuery) return entries.slice(0, limit);
+  const trimmed = lowerQuery.trim();
+  if (!trimmed && !lowerQuery.includes(" ")) return entries.slice(0, limit);
+  const tokens = trimmed.includes(" ") || trimmed.includes("\t") ? trimmed.split(/\s+/).filter(Boolean) : [];
 
-  type Hit = { entry: FileIndexEntry; score: number; depth: number; index: number };
-  const compare = (a: Hit, b: Hit) => b.score - a.score || a.depth - b.depth
-    || a.entry.path.localeCompare(b.entry.path) || a.index - b.index;
+  type Hit = { entry: FileIndexEntry; score: number; ignored: number; depth: number; index: number };
+  const compare = (a: Hit, b: Hit) => b.score - a.score
+    || a.ignored - b.ignored
+    || a.depth - b.depth
+    || a.entry.path.length - b.entry.path.length
+    || a.entry.path.localeCompare(b.entry.path)
+    || a.index - b.index;
   limit = Math.trunc(limit);
   if (!limit) return [];
   // Negative slice limits are relative to the final number of hits.
@@ -135,9 +275,9 @@ export function filterFileEntries(
   const hits: Hit[] = [];
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
-    const score = scoreEntry(entry, lowerQuery);
+    const score = scoreEntry(entry, lowerQuery, tokens);
     if (!score) continue;
-    const hit = { entry, score, depth: pathDepth(entry.path), index };
+    const hit = { entry, score, ignored: entry.ignored ? 1 : 0, depth: pathDepth(entry.path), index };
     if (!bounded || hits.length < limit) {
       hits.push(hit);
       // Worst-first order is a valid max-heap: its root is the cutoff.

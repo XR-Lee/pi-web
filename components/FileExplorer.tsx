@@ -15,7 +15,7 @@ import {
 import { readExpandedPaths, rememberExpandedPaths } from "@/lib/file-tree-expansion";
 import { sortFileTreeSiblings } from "@/lib/file-tree-sort";
 import type { GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
-import type { FileIndexEntry } from "@/lib/file-fuzzy";
+import { EXPLORER_RESULT_LIMIT, type FileIndexEntry } from "@/lib/file-fuzzy";
 import { buildSearchTree, type SearchTreeNode } from "@/lib/search-tree";
 import { useI18n } from "@/hooks/useI18n";
 import { isImeComposing } from "@/lib/ime";
@@ -203,6 +203,7 @@ function TreeNode({
   revealed,
   activePath,
   nameDescending = false,
+  preserveOrder = false,
   t,
 }: {
   node: FileNode;
@@ -226,6 +227,7 @@ function TreeNode({
   /** The file the panel shows beside this tree (docked): marked like a reveal and kept in view. */
   activePath?: string;
   nameDescending?: boolean;
+  preserveOrder?: boolean;
   t: Translate;
 }) {
   const FolderName = onOpenDirectory && node.isDir ? "button" : "span";
@@ -254,7 +256,10 @@ function TreeNode({
     gitStatus !== undefined || changedDirectoryPaths.has(normalizedPath)
   );
   const [children, setChildren] = useState<FileNode[]>(node.children ?? []);
-  const sortedChildren = useMemo(() => sortFileTreeSiblings(children, nameDescending), [children, nameDescending]);
+  const sortedChildren = useMemo(
+    () => (preserveOrder && children === node.children ? children : sortFileTreeSiblings(children, nameDescending)),
+    [children, nameDescending, node.children, preserveOrder],
+  );
   const [loaded, setLoaded] = useState(node.loaded ?? false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -513,6 +518,7 @@ function TreeNode({
               revealed={revealed}
               activePath={activePath}
               nameDescending={nameDescending}
+              preserveOrder={preserveOrder}
               t={t}
             />
           ))}
@@ -616,7 +622,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const [searchQuery, setSearchQuery] = useState("");
   // The search field opens and closes with the toolbar's search icon (toggleSearch); Esc and × close it too.
   const [searchOpen, setSearchOpen] = useState(false);
-  const [searchPaths, setSearchPaths] = useState<string[]>([]);
+  const [searchMatches, setSearchMatches] = useState<FileIndexEntry[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const [searchExpanded, setSearchExpanded] = useState<Set<string>>(new Set());
@@ -640,7 +646,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   useEffect(() => {
     const query = searchQuery.trim();
     if (!query) {
-      setSearchPaths([]);
+      setSearchMatches([]);
       setSearchLoading(false);
       setSearchError(false);
       return;
@@ -649,12 +655,12 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setSearchLoading(true);
     setSearchError(false);
     const timer = setTimeout(() => {
-      fetch(`/api/file-index?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}&kind=file&version=${treeRefreshKey}`, { signal: controller.signal })
+      fetch(`/api/file-index?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}&limit=${EXPLORER_RESULT_LIMIT}&version=${treeRefreshKey}`, { signal: controller.signal })
         .then((response) => response.ok ? response.json() as Promise<{ matches?: FileIndexEntry[] }> : Promise.reject(new Error("Search failed")))
-        .then((data) => setSearchPaths((data.matches ?? []).filter((entry) => !entry.isDir).map((entry) => entry.path)))
+        .then((data) => setSearchMatches(data.matches ?? []))
         .catch(() => {
           if (!controller.signal.aborted) {
-            setSearchPaths([]);
+            setSearchMatches([]);
             setSearchError(true);
           }
         })
@@ -663,13 +669,14 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     return () => { clearTimeout(timer); controller.abort(); };
   }, [cwd, treeRefreshKey, searchQuery]);
 
-  // Results render as a tree; keep every directory that contains a match
-  // expanded, while preserving the user's manual collapses as they type.
+  // Results render as a tree; keep every directory that has matched children
+  // expanded, while leaving standalone directory hits folded (opening one loads
+  // its real directory contents) and preserving manual toggles while typing.
   useEffect(() => {
-    if (searchPaths.length === 0) return;
+    if (searchMatches.length === 0) return;
     const dirs = new Set<string>();
-    for (const relative of searchPaths) {
-      const parts = relative.split("/");
+    for (const entry of searchMatches) {
+      const parts = entry.path.split("/");
       let path = "";
       for (let i = 0; i < parts.length - 1; i++) {
         path = path ? `${path}/${parts[i]}` : parts[i];
@@ -684,7 +691,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       }
       return changed ? next : prev;
     });
-  }, [cwd, searchPaths]);
+  }, [cwd, searchMatches]);
 
   const searchRoots = useMemo(() => {
     const toFileNode = (node: SearchTreeNode): FileNode => ({
@@ -693,10 +700,10 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       isDir: node.isDir,
       size: 0,
       children: node.children.map(toFileNode),
-      loaded: true,
+      loaded: !node.isDir || node.children.length > 0,
     });
-    return buildSearchTree(searchPaths).map(toFileNode);
-  }, [cwd, searchPaths]);
+    return buildSearchTree(searchMatches, { preserveOrder: true }).map(toFileNode);
+  }, [cwd, searchMatches]);
 
   const gitStatusByPath = useMemo(() => new Map(
     gitFiles.map((status) => [normalizeFilePathSlashes(status.filePath), status]),
@@ -1323,8 +1330,8 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           <div style={{ paddingTop: 3 }}>
             {searchLoading && <div role="status" style={{ padding: "6px 2px", fontSize: 11, color: "var(--text-dim)" }}>{t("sidebar.searchingFiles")}</div>}
             {!searchLoading && searchError && <div role="alert" style={{ padding: "6px 2px", fontSize: 11, color: "var(--danger)" }}>{t("i18n.networkError")}</div>}
-            {!searchLoading && !searchError && searchPaths.length === 0 && <div style={{ padding: "6px 2px", fontSize: 11, color: "var(--text-dim)" }}>{t("sidebar.noMatchingFiles")}</div>}
-            {!searchLoading && !searchError && searchPaths.length > 0 && (
+            {!searchLoading && !searchError && searchMatches.length === 0 && <div style={{ padding: "6px 2px", fontSize: 11, color: "var(--text-dim)" }}>{t("sidebar.noMatchingFiles")}</div>}
+            {!searchLoading && !searchError && searchMatches.length > 0 && (
               <div>
                 {searchRoots.map((node) => (
                   <TreeNode
@@ -1350,6 +1357,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                     deleteMark={deleteMark}
                     revealed={null}
                     activePath={activePath}
+                    preserveOrder
                     t={t}
                   />
                 ))}

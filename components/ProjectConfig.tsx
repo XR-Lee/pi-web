@@ -313,8 +313,10 @@ export function ProjectConfig({ cwd, sessionId, onReloaded, onChanged, onOpenSki
   }, false);
 
   const needle = filter.trim().toLowerCase();
+  const filterTerms = needle ? needle.split(/\s+/) : [];
+  const hasAllTerms = (haystack: string) => filterTerms.length === 0 || filterTerms.every((term) => haystack.includes(term));
   const matches = (group: ProjectResourceGroup, item: ProjectResourceItem) =>
-    !needle || `${group.label} ${item.name}`.toLowerCase().includes(needle);
+    hasAllTerms(`${group.label} ${item.name}`.toLowerCase());
   const visible = groups.filter((group) => group.items.some((item) => matches(group, item)));
   // Sorted, so a row does not jump when an override adds or drops its project entry.
   // Package switches and counts always cover the whole package; search only picks rows.
@@ -325,13 +327,13 @@ export function ProjectConfig({ cwd, sessionId, onReloaded, onChanged, onOpenSki
   const isBuiltin = (item: ProjectResourceItem) => item.type === "extensions" && item.path.startsWith("builtin:");
   const builtinName = (item: ProjectResourceItem) => item.path.slice("builtin:".length);
   const visibleBuiltins = groups.flatMap((group) => group.items.filter(isBuiltin))
-    .filter((item) => !needle || `mcp ${t(`mcp.builtin.${builtinName(item)}`)}`.toLowerCase().includes(needle));
+    .filter((item) => hasAllTerms(`mcp ${t(`mcp.builtin.${builtinName(item)}`)}`.toLowerCase()));
   const standalone = visible
     .filter((group) => group.origin === "top-level")
     .map((group) => ({ ...group, items: group.items.filter((item) => !isBuiltin(item)) }))
     .filter((group) => group.items.some((item) => matches(group, item)));
-  const visibleAgentRows = agentRows.filter((row) => !needle || `${row.label} ${row.name}`.toLowerCase().includes(needle));
-  const visibleMcpServers = mcpServers.filter((server) => !needle || `mcp ${server.name}`.toLowerCase().includes(needle));
+  const visibleAgentRows = agentRows.filter((row) => hasAllTerms(`${row.label} ${row.name}`.toLowerCase()));
+  const visibleMcpServers = mcpServers.filter((server) => hasAllTerms(`mcp ${server.name}`.toLowerCase()));
   /** The whole feature can be off in this project; the rows still show what would apply. */
   const subagentsInactive = features.subagents ? !(features.subagents.project?.enabled ?? features.subagents.enabled) : false;
   const trusted = data?.projectResourcesLoaded ?? true;

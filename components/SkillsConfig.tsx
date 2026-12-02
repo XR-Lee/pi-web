@@ -661,8 +661,12 @@ export function SkillsConfig({
   const openList = () => { setView("list"); setDeleteError(null); };
   const availableUpdates = Object.values(updateStatuses).filter((status) => status.state === "update-available").length;
   const needle = filter.trim().toLowerCase();
-  const visibleSkills = needle
-    ? skills.filter((skill) => `${skill.name} ${skill.description}`.toLowerCase().includes(needle))
+  const filterTerms = needle ? needle.split(/\s+/) : [];
+  const visibleSkills = filterTerms.length
+    ? skills.filter((skill) => {
+      const haystack = `${skill.name} ${skill.description}`.toLowerCase();
+      return filterTerms.every((term) => haystack.includes(term));
+    })
     : skills;
   // Grouped by where a skill comes from: yours, this project's files, then one group per package.
   const sourceGroups = new Map<string, { label: string; rank: string; skills: Skill[] }>();

@@ -33,7 +33,7 @@ test("search result rows offer mention and download actions like the file tree",
 test("keeps search on the bounded index and reports request failures", () => {
   assert.match(source, /setSearchError\(true\)/);
   assert.match(source, /role="alert"/);
-  assert.match(source, /kind=file&version=/);
+  assert.match(source, /limit=\$\{EXPLORER_RESULT_LIMIT\}&version=/);
   assert.match(apiSource, /kind === "file"/);
   assert.match(apiSource, /clientTruncated/);
   assert.match(apiSource, /serverHardTruncated/);

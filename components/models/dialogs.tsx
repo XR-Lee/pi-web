@@ -171,9 +171,12 @@ export function ModelPickerDialog({
   // Models already in chat stay listed, checked and locked, so the provider's
   // full set is visible and a missing model is not mistaken for an outage.
   const shown = catalog.filter((model) => !normalizedQuery
-    || model.id.toLocaleLowerCase().includes(normalizedQuery)
-    || modelPickerRef(model.provider, model.id).toLocaleLowerCase().includes(normalizedQuery)
-    || model.name?.toLocaleLowerCase().includes(normalizedQuery));
+    || normalizedQuery.split(/\s+/).every((term) => (
+      model.id.toLocaleLowerCase().includes(term)
+      || modelPickerRef(model.provider, model.id).toLocaleLowerCase().includes(term)
+      || (typeof providerLabel === "function" && providerLabel(model.provider)?.toLocaleLowerCase().includes(term))
+      || model.name?.toLocaleLowerCase().includes(term)
+    )));
   const isListed = (model: RuntimeCatalogModel) => listedRefs.has(modelPickerRef(model.provider, model.id));
   const grouped = new Map<string, RuntimeCatalogModel[]>();
   for (const model of shown) {

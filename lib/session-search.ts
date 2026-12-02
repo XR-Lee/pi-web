@@ -3,9 +3,12 @@ import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import type { SessionInfo } from "./types";
 import { stripAnsi } from "./ansi";
+import { getFileName } from "./file-paths";
 import { getSessionDisplayTitle } from "./session-display-title";
 import { isUnnamedSideChat } from "./session-family";
 import { SIDE_CHAT_TYPE } from "./side-chat";
+import { skillExpansionToCommand } from "./slash-display";
+import { workspaceKeyOf } from "./workspace-key";
 
 const MAX_FILES = 500;
 const MAX_RESULTS = 30;
@@ -16,6 +19,10 @@ const CACHE_UNITS = 32 * 1024 * 1024;
 
 interface SearchMessage {
   entryId?: string;
+  /** False when superseded by a newer in-session branch. */
+  active: boolean;
+  /** False for history copied into a fork before the fork's own header timestamp. */
+  ownInFork: boolean;
   blocks: { text: string; blockIndex: number }[];
 }
 
@@ -53,6 +60,10 @@ export interface SessionSearchResult {
 export interface SessionSearchResponse {
   results: SessionSearchResult[];
   truncated: boolean;
+}
+
+export interface SessionSearchOptions {
+  projectNames?: Readonly<Record<string, string>>;
 }
 
 // Quotes delimit a phrase only at a term boundary; embedded quotes stay literal.
@@ -102,11 +113,97 @@ function rememberTranscript(path: string, entry: CachedTranscript) {
   cache.units += entry.units;
 }
 
-// Scan recent sessions without a search index; reuse only complete transcripts.
+const LINE_LINK_RE = /^\{[^\n]{0,220}?"id":"([^"]+)","parentId":(?:"([^"]+)"|(null))/;
+
+function isNonDialogOversizedLine(line: string): boolean {
+  const head = line.slice(0, 320);
+  return !head.includes('"role":"user"') && !head.includes('"role":"assistant"');
+}
+
+function stripForkTitleEnvelope(title: string): string {
+  return title.replace(/^(?:Fork: |分叉：)/, "").replace(/ · [0-9a-f]{4}$/, "");
+}
+
+function markActiveBranch(
+  messages: SearchMessage[],
+  parentById: Map<string, string | null>,
+  lastEntryId: string | undefined,
+  hasBranches: boolean,
+): void {
+  if (!hasBranches || !lastEntryId || messages.length === 0) return;
+  const activeIds = new Set<string>();
+  let cur: string | null | undefined = lastEntryId;
+  while (cur && !activeIds.has(cur)) {
+    activeIds.add(cur);
+    cur = parentById.get(cur);
+  }
+  for (const msg of messages) {
+    if (msg.entryId && parentById.has(msg.entryId) && !activeIds.has(msg.entryId)) {
+      msg.active = false;
+    }
+  }
+}
+
+function buildMessageSnippet(
+  session: SessionInfo,
+  message: SearchMessage,
+  text: string,
+  matchers: readonly RegExp[],
+  navigable: boolean,
+): SessionSearchResult | undefined {
+  const match = matchers.map((matcher) => matcher.exec(text)).find(Boolean);
+  if (!match) return undefined;
+  const start = match.index;
+  const end = start + match[0].length;
+  let blockOffset = 0;
+  const matchedBlock = message.blocks.find((block) => {
+    const blockEnd = blockOffset + block.text.length;
+    blockOffset = blockEnd + 1;
+    return start <= blockEnd;
+  });
+  return {
+    session,
+    ...(navigable && message.entryId !== undefined ? { entryId: message.entryId } : {}),
+    ...(navigable ? { blockIndex: matchedBlock!.blockIndex } : {}),
+    before: (start > 80 ? "..." : "") + text.slice(Math.max(0, start - 80), start).replace(/\s+/g, " ").trimStart(),
+    match: match[0].replace(/\s+/g, " "),
+    after: text.slice(end, end + 80).replace(/\s+/g, " ").trimEnd() + (end + 80 < text.length ? "..." : ""),
+  };
+}
+
+function buildTitleHit(session: SessionInfo, title: string, matchers: readonly RegExp[]): SessionSearchResult | undefined {
+  const hit = matchers.map((matcher) => matcher.exec(title)).find(Boolean);
+  if (!hit) return undefined;
+  return {
+    session,
+    titleOnly: true,
+    before: title.slice(0, hit.index),
+    match: hit[0],
+    after: title.slice(hit.index + hit[0].length),
+  };
+}
+
+interface CandidateMeta {
+  session: SessionInfo;
+  index: number;
+  side: boolean;
+  dedupeFork: boolean;
+  displayTitle: string;
+  /** Empty when a fork merely carries its live parent's default forked title. */
+  searchableTitle: string;
+  basePending: RegExp[];
+  contentMatchers: RegExp[];
+  fullTitleMatch: boolean;
+}
+
+// Scan sessions with relevance tiers (3: title match across full catalog,
+// 2: single-message hit covering all content terms, 1: cross-message hit on
+// the active branch), excluding subagent and routine-only sessions.
 export async function searchSessionContents(
   sessions: readonly SessionInfo[],
   query: string,
   requestSignal?: AbortSignal,
+  options?: SessionSearchOptions,
 ): Promise<SessionSearchResponse> {
   const response: SessionSearchResponse = { results: [], truncated: false };
   const needle = query.trim();
@@ -118,8 +215,14 @@ export async function searchSessionContents(
   const timeout = AbortSignal.timeout(TIME_BUDGET_MS);
   const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
   const candidates = sessions
-    .filter((session) => !session.transient && session.path)
+    .filter((session) => (
+      !session.transient
+      && Boolean(session.path)
+      && session.relation?.kind !== "subagent"
+      && !session.routineRunOnly
+    ))
     .sort((a, b) => b.modified.localeCompare(a.modified));
+  const candidateById = new Map(candidates.map((s) => [s.id, s]));
 
   const scoped = candidates.slice(0, MAX_FILES);
   if (!signal.aborted) {
@@ -129,155 +232,319 @@ export async function searchSessionContents(
     for (const path of cache.entries.keys()) if (!ranks.has(path)) dropCached(path);
   }
   if (candidates.length > scoped.length) response.truncated = true;
+  if (signal.aborted) {
+    response.truncated = true;
+    return response;
+  }
 
-  for (const session of scoped) {
-    if (response.results.length >= MAX_RESULTS || signal.aborted || Date.now() >= deadline) {
+  // Precompute in-memory title & project metadata across the full catalog so a
+  // slow cold body scan never drops known title matches.
+  const metas: CandidateMeta[] = candidates.map((session, index) => {
+    const side = session.relation?.kind === "side";
+    const parent = session.relation?.kind === "fork" && session.parentSessionId
+      ? candidateById.get(session.parentSessionId)
+      : undefined;
+    const dedupeFork = Boolean(parent);
+    const displayTitle = side ? (isUnnamedSideChat(session.name) ? "" : session.name!) : getSessionDisplayTitle(session);
+    const parentTitle = parent ? getSessionDisplayTitle(parent) : "";
+    const inheritedForkTitle = Boolean(
+      parent && stripForkTitleEnvelope(displayTitle) === stripForkTitleEnvelope(parentTitle),
+    );
+
+    let projectText = "";
+    if (matchers.length > 1) {
+      const alias = options?.projectNames?.[workspaceKeyOf(session)];
+      const dirName = getFileName(session.projectRoot ?? session.cwd);
+      projectText = alias && alias !== dirName ? `${alias}\n${dirName}` : dirName;
+    }
+
+    const matchedInTitle = displayTitle ? matchers.filter((m) => m.test(displayTitle)) : [];
+    const ownTitleHit = matchedInTitle.length > 0
+      && (!inheritedForkTitle || matchedInTitle.some((m) => !m.test(parentTitle)));
+    const searchableTitle = ownTitleHit ? displayTitle : "";
+    const titleHitCount = searchableTitle ? matchedInTitle.length : 0;
+    const basePending = matchers.filter((m) => !(searchableTitle && m.test(searchableTitle)) && !(projectText && m.test(projectText)));
+    const nonProject = matchers.filter((m) => !(projectText && m.test(projectText)));
+    const contentMatchers = nonProject.length > 0 ? nonProject : matchers;
+    const fullTitleMatch = titleHitCount > 0 && basePending.length === 0;
+
+    return {
+      session,
+      index,
+      side,
+      dedupeFork,
+      displayTitle,
+      searchableTitle,
+      basePending,
+      contentMatchers,
+      fullTitleMatch,
+    };
+  });
+
+  const hitsByIndex = new Map<number, { tier: number; index: number; result: SessionSearchResult }>();
+  let seededTier3Count = 0;
+
+  // Seed non-side full-title matches across the entire catalog before touching disk.
+  for (const meta of metas) {
+    if (!meta.side && meta.fullTitleMatch) {
+      if (seededTier3Count < MAX_RESULTS) {
+        const hit = buildTitleHit(meta.session, meta.displayTitle, matchers);
+        if (hit) {
+          hitsByIndex.set(meta.index, { tier: 3, index: meta.index, result: hit });
+          seededTier3Count++;
+        }
+      } else {
+        response.truncated = true;
+      }
+    }
+  }
+
+  // Counts of confirmed hits strictly earlier than the current `index`.
+  let earlierTier3 = 0;
+  let earlierTier2Plus = 0;
+
+  for (let index = 0; index < scoped.length; index++) {
+    const meta = metas[index];
+    const { session, side, dedupeFork, displayTitle, searchableTitle, basePending, contentMatchers, fullTitleMatch } = meta;
+
+    if (signal.aborted || Date.now() >= deadline) {
       response.truncated = true;
       break;
     }
-    const side = session.relation?.kind === "side";
-    const title = side ? (isUnnamedSideChat(session.name) ? "" : session.name!) : getSessionDisplayTitle(session);
-    const titlePending = matchers.filter((matcher) => !matcher.test(title));
-    let pending = titlePending;
-    let snippet: SessionSearchResult | undefined;
-    let found = false;
-    let ownText = !side;
-    const matchMessage = ({ entryId, blocks }: SearchMessage) => {
-      const text = blocks.length === 1 ? blocks[0].text : blocks.map((block) => block.text).join("\n");
-      pending = pending.filter((matcher) => !matcher.test(text));
-      const match = snippet ? null : matchers.map((matcher) => matcher.exec(text)).find(Boolean);
-      if (!match) return;
-      const start = match.index;
-      const end = start + match[0].length;
-      let blockOffset = 0;
-      const matchedBlock = blocks.find((block) => {
-        const blockEnd = blockOffset + block.text.length;
-        blockOffset = blockEnd + 1;
-        return start <= blockEnd;
-      });
-      snippet = {
-        session,
-        ...(entryId !== undefined ? { entryId } : {}),
-        blockIndex: matchedBlock!.blockIndex,
-        before: (start > 80 ? "..." : "") + text.slice(Math.max(0, start - 80), start).replace(/\s+/g, " ").trimStart(),
-        match: match[0].replace(/\s+/g, " "),
-        after: text.slice(end, end + 80).replace(/\s+/g, " ").trimEnd() + (end + 80 < text.length ? "..." : ""),
-      };
-    };
+    if (earlierTier3 >= MAX_RESULTS) {
+      response.truncated = true;
+      break;
+    }
+    if (!fullTitleMatch && earlierTier2Plus >= MAX_RESULTS) {
+      response.truncated = true;
+      if (hitsByIndex.get(index)?.tier === 3) {
+        earlierTier3++;
+        earlierTier2Plus++;
+      }
+      continue;
+    }
 
+    let ownText = !side;
     const stamp = await fileStamp(session.path);
     let cached = cache.entries.get(session.path);
     if (cached && (cached.side !== side || !sameStamp(cached.stamp, stamp))) {
       dropCached(session.path);
       cached = undefined;
     }
+
+    let messages: SearchMessage[] = [];
     let capped = false;
-    let collected: CachedTranscript | undefined;
+    let abortedOrTimedOut = false;
+
     if (cached) {
       if (signal.aborted || Date.now() >= deadline) {
         response.truncated = true;
         break;
       }
       ownText = cached.ownText;
-      for (const message of cached.messages) {
-        if (signal.aborted || Date.now() >= deadline) {
-          response.truncated = true;
-          break;
-        }
-        matchMessage(message);
-        if (snippet && !pending.length) break;
-      }
+      messages = cached.messages;
     } else {
       const stream = createReadStream(session.path, { encoding: "utf8", end: MAX_FILE_BYTES - 1, signal });
       const lines = createInterface({ input: stream, crlfDelay: Infinity });
       const baseUnits = 64 + session.path.length;
-      if (stamp && stamp.size < MAX_FILE_BYTES) collected = { stamp, side, ownText, messages: [], units: baseUnits };
+      let canCache = Boolean(stamp && stamp.size < MAX_FILE_BYTES);
+      let units = baseUnits;
+      let forkHeaderTs: string | undefined;
+      let sawHeader = false;
+      const parentById = new Map<string, string | null>();
+      const seenParents = new Set<string>();
+      let lastEntryId: string | undefined;
+      let hasBranches = false;
+
+      const trackLink = (id: unknown, parentId: unknown) => {
+        if (typeof id !== "string" || !id || (typeof parentId !== "string" && parentId !== null)) return;
+        const parentKey = parentId ?? "\0root";
+        if (seenParents.has(parentKey)) hasBranches = true;
+        else seenParents.add(parentKey);
+        parentById.set(id, parentId);
+        lastEntryId = id;
+      };
+
       try {
         for await (const line of lines) {
           if (signal.aborted || Date.now() >= deadline) {
-            collected = undefined;
+            canCache = false;
+            abortedOrTimedOut = true;
             response.truncated = true;
             break;
           }
-          // Inherited lines are read but not parsed.
-          if (!ownText && !line.includes(SIDE_CHAT_TYPE)) continue;
-          if (line.length > MAX_LINE_CHARS) {
-            collected = undefined;
-            response.truncated = true;
+          if (!ownText && !line.includes(SIDE_CHAT_TYPE)) {
+            if (line.length > MAX_LINE_CHARS) continue;
+            const m = LINE_LINK_RE.exec(line);
+            if (m) trackLink(m[1], m[3] === "null" ? null : m[2]);
             continue;
           }
+          let parseTarget = line;
+          if (parseTarget.length > MAX_LINE_CHARS) {
+            const m = LINE_LINK_RE.exec(parseTarget);
+            if (m) trackLink(m[1], m[3] === "null" ? null : m[2]);
+            if (isNonDialogOversizedLine(parseTarget) && (!side || !parseTarget.includes(SIDE_CHAT_TYPE))) continue;
+            // Use `+` (not a large `{N,}` quantifier, which overflows V8's regex stack on multi-MiB base64).
+            if (parseTarget.length <= MAX_FILE_BYTES && parseTarget.includes('"type":"image"')) {
+              parseTarget = parseTarget.replace(/"data":"[A-Za-z0-9+/=\r\n]+"/g, '"data":""');
+            }
+            if (parseTarget.length > MAX_LINE_CHARS) {
+              canCache = false;
+              response.truncated = true;
+              continue;
+            }
+          }
           let entry;
-          try { entry = JSON.parse(line); } catch { collected = undefined; continue; }
+          try { entry = JSON.parse(parseTarget); } catch { canCache = false; continue; }
+          if (!sawHeader && entry?.type === "session") {
+            sawHeader = true;
+            if (typeof entry.timestamp === "string") forkHeaderTs = entry.timestamp;
+            continue;
+          }
+          trackLink(entry?.id, entry?.parentId);
           if (side && entry?.type === "custom_message" && entry.customType === SIDE_CHAT_TYPE) {
             // A nested side chat starts over at its last boundary.
             ownText = true;
-            pending = titlePending;
-            snippet = undefined;
-            if (collected) {
-              collected.messages.length = 0;
-              collected.units = baseUnits;
-            }
+            messages = [];
+            units = baseUnits;
             continue;
           }
           if (!ownText || entry?.type !== "message" || !["user", "assistant"].includes(entry.message?.role)) continue;
           const content: unknown = entry.message.content;
           const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
-          // Match what the chat shows: assistant text renders without terminal escapes.
-          const shown = entry.message.role === "assistant" ? stripAnsi : (value: string) => value;
-          const textBlocks = blocks.flatMap((block, blockIndex) => block?.type === "text" && typeof block.text === "string" ? [{ text: shown(block.text as string), blockIndex }] : []);
+          const cleanBlock = entry.message.role === "assistant"
+            ? stripAnsi
+            : (value: string) => skillExpansionToCommand(value) ?? value;
+          const textBlocks = blocks.flatMap((block, blockIndex) => (
+            block?.type === "text" && typeof block.text === "string"
+              ? [{ text: cleanBlock(block.text as string), blockIndex }]
+              : []
+          ));
           if (!textBlocks.length) continue;
-          const message: SearchMessage = { entryId: typeof entry.id === "string" ? entry.id : undefined, blocks: textBlocks };
-          matchMessage(message);
-          if (snippet && !pending.length && !side) {
-            collected = undefined;
-            break;
-          }
-          if (collected) {
-            collected.units += 64 + (message.entryId?.length ?? 0) + textBlocks.reduce((units, block) => units + 16 + block.text.length, 0);
-            if (collected.units <= CACHE_UNITS) collected.messages.push(message);
-            else collected = undefined;
+          const ownInFork = !forkHeaderTs || typeof entry.timestamp !== "string" || entry.timestamp >= forkHeaderTs;
+          const message: SearchMessage = {
+            entryId: typeof entry.id === "string" ? entry.id : undefined,
+            active: true,
+            ownInFork,
+            blocks: textBlocks,
+          };
+          messages.push(message);
+          if (canCache) {
+            units += 64 + (message.entryId?.length ?? 0) + textBlocks.reduce((acc, block) => acc + 16 + block.text.length, 0);
+            if (units > CACHE_UNITS) canCache = false;
           }
         }
       } catch {
         // Missing/unreadable files and interrupted reads must not hide other results.
-        collected = undefined;
+        canCache = false;
         response.truncated = true;
       } finally {
         capped = stream.bytesRead >= MAX_FILE_BYTES;
-        if (collected && (!stream.readableEnded || stream.bytesRead !== collected.stamp.size || capped)) collected = undefined;
+        if (!stream.readableEnded || (stamp && stream.bytesRead !== stamp.size) || capped) canCache = false;
         lines.close();
         stream.destroy();
       }
-    }
-    // A later boundary in the unread rest could still discard a side chat's match.
-    if (side && snippet && (capped || signal.aborted || Date.now() >= deadline)) {
-      snippet = undefined;
-      response.truncated = true;
-    }
-    if (snippet && !pending.length) {
-      response.results.push(snippet);
-      found = true;
-    }
-    if (!found && capped) response.truncated = true;
-    // The catalog already resolves the latest session_info; share the sidebar's fallback too.
-    if (!found && ownText && !signal.aborted && Date.now() < deadline) {
-      const hit = title && matchers.every((matcher) => matcher.test(title)) ? matchers[0].exec(title) : null;
-      if (hit) response.results.push({
-        session,
-        titleOnly: true,
-        before: title.slice(0, hit.index),
-        match: hit[0],
-        after: title.slice(hit.index + hit[0].length),
-      });
-    }
-    // Do not publish text from a file that changed while the stream was open.
-    if (collected && !signal.aborted) {
-      const after = await fileStamp(session.path);
-      if (!signal.aborted && sameStamp(collected.stamp, after)) {
-        collected.ownText = ownText;
-        rememberTranscript(session.path, collected);
+
+      markActiveBranch(messages, parentById, lastEntryId, hasBranches);
+
+      // Do not publish text from a file that changed while the stream was open.
+      if (canCache && stamp && !signal.aborted) {
+        const after = await fileStamp(session.path);
+        if (!signal.aborted && sameStamp(stamp, after)) {
+          rememberTranscript(session.path, { stamp, side, ownText, messages, units });
+        }
       }
     }
+
+    const titleHitCount = searchableTitle ? matchers.filter((m) => m.test(searchableTitle)).length : 0;
+    let activePending = basePending;
+    let activeOwnHit = titleHitCount > 0;
+    let bestActive: { message: SearchMessage; text: string; coversAllContent: boolean; contentHits: number } | undefined;
+    let bestSelfContained: { message: SearchMessage; text: string } | undefined;
+
+    for (const message of messages) {
+      if (signal.aborted || Date.now() >= deadline) {
+        abortedOrTimedOut = true;
+        response.truncated = true;
+        break;
+      }
+      if (dedupeFork && !message.ownInFork) continue;
+      const text = message.blocks.length === 1
+        ? message.blocks[0].text
+        : message.blocks.map((block) => block.text).join("\n");
+
+      let anyHit = false;
+      for (const matcher of matchers) {
+        if (matcher.test(text)) { anyHit = true; break; }
+      }
+      if (!anyHit) continue;
+
+      if ((!bestSelfContained || (!bestSelfContained.message.active && message.active)) && basePending.every((m) => m.test(text))) {
+        bestSelfContained = { message, text };
+      }
+      if (!message.active) continue;
+
+      activeOwnHit = true;
+      if (activePending.length) activePending = activePending.filter((matcher) => !matcher.test(text));
+      let contentHits = 0;
+      for (const matcher of contentMatchers) {
+        if (matcher.test(text)) contentHits++;
+      }
+      const coversAllContent = contentHits === contentMatchers.length;
+      const rank = (coversAllContent ? 10_000 : 0) + contentHits;
+      const bestRank = bestActive ? (bestActive.coversAllContent ? 10_000 : 0) + bestActive.contentHits : -1;
+      if (rank > bestRank) {
+        bestActive = { message, text, coversAllContent, contentHits };
+      }
+    }
+
+    // A later boundary in the unread rest could still discard a side chat's match.
+    if (side && (bestActive || bestSelfContained) && (capped || abortedOrTimedOut || signal.aborted || Date.now() >= deadline)) {
+      bestActive = undefined;
+      bestSelfContained = undefined;
+      response.truncated = true;
+    }
+
+    if (capped) response.truncated = true;
+    // If the file hit the 16 MiB cap, trailing branch switches are unread: do not
+    // combine terms across messages or emit an unverified branch entryId.
+    let found = false;
+    if (!capped && ownText && activeOwnHit && activePending.length === 0 && bestActive) {
+      const snippet = buildMessageSnippet(session, bestActive.message, bestActive.text, matchers, true);
+      if (snippet) {
+        const tier = fullTitleMatch ? 3 : bestActive.coversAllContent ? 2 : 1;
+        hitsByIndex.set(index, { tier, index, result: snippet });
+        found = true;
+      }
+    } else if (ownText && bestSelfContained && (capped || !fullTitleMatch)) {
+      const snippet = buildMessageSnippet(session, bestSelfContained.message, bestSelfContained.text, matchers, false);
+      if (snippet) {
+        const tier = fullTitleMatch ? 3 : contentMatchers.every((m) => m.test(bestSelfContained.text)) ? 2 : 1;
+        hitsByIndex.set(index, { tier, index, result: snippet });
+        found = true;
+      }
+    }
+
+    if (!found && side && ownText && fullTitleMatch && !abortedOrTimedOut && !signal.aborted && Date.now() < deadline) {
+      const hit = buildTitleHit(session, displayTitle, matchers);
+      if (hit) hitsByIndex.set(index, { tier: 3, index, result: hit });
+    }
+
+    const finalTier = hitsByIndex.get(index)?.tier ?? 0;
+    if (finalTier >= 3) earlierTier3++;
+    if (finalTier >= 2) earlierTier2Plus++;
   }
+
+  // Caller cancellation discards partial hits; internal budget timeout keeps collected ones.
+  if (requestSignal?.aborted) {
+    return { results: [], truncated: true };
+  }
+
+  const scored = [...hitsByIndex.values()].sort((a, b) => b.tier - a.tier || a.index - b.index);
+  if (scored.length > MAX_RESULTS) {
+    response.truncated = true;
+    scored.length = MAX_RESULTS;
+  }
+  response.results = scored.map((item) => item.result);
   return response;
 }
