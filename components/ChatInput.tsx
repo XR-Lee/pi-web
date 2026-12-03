@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState, useCallback, useEffect, useId, useLayoutEffect, useImperativeHandle, useSyncExternalStore, forwardRef, KeyboardEvent } from "react";
+import React, { useRef, useState, useCallback, useEffect, useId, useLayoutEffect, useImperativeHandle, useMemo, useSyncExternalStore, forwardRef, KeyboardEvent } from "react";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { BuiltinSlashCommandResult, CompactResultInfo, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
 import type { SkillsResponse } from "@/lib/api-types";
@@ -776,7 +776,11 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const [attachView, setAttachView] = useState<"root" | "snippets">("root");
   const [attachFlyout, setAttachFlyout] = useState<{ panel: MenuRect; row: MenuRect } | null>(null);
   const [attachDrillMinWidth, setAttachDrillMinWidth] = useState<number | null>(null);
-  const snippetGroups = groupNotesByTag((useNotes() ?? []).filter((note) => note.kind === "phrase"));
+  const notes = useNotes();
+  const snippetGroups = useMemo(
+    () => groupNotesByTag((notes ?? []).filter((note) => note.kind === "phrase")),
+    [notes],
+  );
   const hasAttachMenu = Boolean(onOpenImageGeneration) || snippetGroups.length > 0;
   const [controlsMenuOpen, setControlsMenuOpen] = useState(false);
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
@@ -2021,21 +2025,23 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, [showAtMenu, atQuery]);
 
   // Build model options: prefer modelList (has provider info), fallback to modelNames
-  const modelOptions: ModelSelectorOption[] = (() => {
-    if (modelList && modelList.length > 0) {
-      return modelList.map((m) => ({ provider: m.provider, modelId: m.id, name: m.name, modelOrder: m.modelOrder }));
+  const modelOptions = useMemo<ModelSelectorOption[]>(() => {
+    const next: ModelSelectorOption[] = modelList && modelList.length > 0
+      ? modelList.map((m) => ({ provider: m.provider, modelId: m.id, name: m.name, modelOrder: m.modelOrder }))
+      : Object.entries(modelNames ?? {}).map(([modelId, name]) => ({
+          provider: model?.provider ?? "unknown",
+          modelId,
+          name,
+        }));
+    // A session may run a model outside `enabledModels`: list it so the menu shows the choice.
+    const outsideModel = model && !next.some((m) => m.provider === model.provider && m.modelId === model.modelId)
+      ? allModelList?.find((m) => m.provider === model.provider && m.id === model.modelId)
+      : undefined;
+    if (outsideModel) {
+      next.push({ provider: outsideModel.provider, modelId: outsideModel.id, name: outsideModel.name, modelOrder: outsideModel.modelOrder });
     }
-    return Object.entries(modelNames ?? {}).map(([modelId, name]) => ({
-      provider: model?.provider ?? "unknown",
-      modelId,
-      name,
-    }));
-  })();
-  // A session may run a model outside `enabledModels`: list it so the menu shows the choice.
-  const outsideModel = model && !modelOptions.some((m) => m.provider === model.provider && m.modelId === model.modelId)
-    ? allModelList?.find((m) => m.provider === model.provider && m.id === model.modelId)
-    : undefined;
-  if (outsideModel) modelOptions.push({ provider: outsideModel.provider, modelId: outsideModel.id, name: outsideModel.name, modelOrder: outsideModel.modelOrder });
+    return next;
+  }, [allModelList, model, modelList, modelNames]);
 
   const compactSavedTokens = compactResult
     ? Math.max(0, compactResult.tokensBefore - compactResult.estimatedTokensAfter)

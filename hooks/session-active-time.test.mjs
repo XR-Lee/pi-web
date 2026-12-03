@@ -25,11 +25,19 @@ test("active time merges only the same session, with either live or snapshot lea
       [100, null, 100],
       [undefined, null, undefined],
     ]) {
-      const stats = callback("sessionStats", {
-        data: { sessionId: "one", totalActiveMs: snapshot, context: { messages: [] } },
-        liveActiveTime: live, sessionStatsOverride: override, contextUsage: null,
-        messages: [{}], sessionIdRef: { current: "one" }, session: { id: "one" },
+      const data = { sessionId: "one", totalActiveMs: snapshot, context: { messages: [] } };
+      const messages = [{}];
+      const mergedSessionStats = callback("mergedSessionStats", {
+        hasSessionStatsOverride: Boolean(override),
+        data,
+        messages,
         mergeSessionStats: () => ({ tokens: { total: 1 } }),
+      })();
+      const stats = callback("sessionStats", {
+        data,
+        liveActiveTime: live, sessionStatsOverride: override, contextUsage: null,
+        messages, sessionIdRef: { current: "one" }, session: { id: "one" },
+        mergedSessionStats,
       })();
       assert.equal(stats.totalActiveMs, expected);
     }

@@ -5764,6 +5764,45 @@ span.token.table {
   }
 }
 
+.file-tree-row {
+  background: transparent;
+}
+.file-tree-row[aria-current="true"] {
+  background: var(--bg-selected);
+}
+.file-tree-row:hover {
+  background: var(--bg-hover);
+}
+.file-tree-row[data-delete-pending="true"] {
+  background: color-mix(in srgb, var(--danger) 6%, transparent);
+}
+.file-tree-row[data-drop-target="true"] {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.file-tree-row-icon,
+.file-tree-row-name {
+  color: var(--text-muted);
+}
+.file-tree-row:hover .file-tree-row-icon,
+.file-tree-row:hover .file-tree-row-name,
+.file-tree-row[aria-current="true"] .file-tree-row-icon,
+.file-tree-row[aria-current="true"] .file-tree-row-name {
+  color: var(--text);
+}
+.file-tree-row-git {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.file-tree-row-git-dot {
+  width: 14px;
+  height: 14px;
+  justify-content: center;
+}
+.file-tree-row:hover .file-tree-row-git {
+  display: none;
+}
+
 .file-tree-row-actions {
   position: absolute;
   right: 2px;

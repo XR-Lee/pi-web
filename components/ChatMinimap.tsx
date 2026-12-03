@@ -431,9 +431,3 @@ export function ChatMinimap({ sessionId, leafId, outlineRevision, ...props }: Pr
   if (!sessionId || items.length < 2) return null;
   return <LocatedMinimap key={JSON.stringify([sessionId, leafId])} {...props} items={items} label={t("chatMinimap.userOutline")} />;
 }
-
-export function useMessageRefs(count: number): RefObject<(HTMLDivElement | null)[]> {
-  const refs = useRef<(HTMLDivElement | null)[]>([]);
-  refs.current = Array(count).fill(null).map((_, i) => refs.current[i] ?? null);
-  return refs;
-}

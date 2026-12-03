@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, useState, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import { forwardRef, memo, useState, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { iconStroke } from "./iconStroke";
 import { getFileIcon, SidebarChevronGlyph } from "./FileIcons";
@@ -184,7 +184,7 @@ function DismissButton({ onClick, title }: { onClick: () => void; title: string 
   );
 }
 
-function TreeNode({
+const TreeNode = memo(function TreeNodeInner({
   node,
   depth,
   cwd,
@@ -263,7 +263,6 @@ function TreeNode({
   const [loaded, setLoaded] = useState(node.loaded ?? false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [hovered, setHovered] = useState(false);
 
   const loadChildren = useCallback(async (force = false) => {
     if (loaded && !force) return;
@@ -314,6 +313,8 @@ function TreeNode({
         aria-current={isRevealed ? "true" : undefined}
         className="file-tree-row"
         data-upload-directory={node.isDir ? node.fullPath : undefined}
+        data-drop-target={node.isDir && dropTargetPath === node.fullPath ? "true" : undefined}
+        data-delete-pending={markPhase === "pending" ? "true" : undefined}
         draggable
         onDragStart={(event) => {
           if ((event.target as Element).closest(".file-row-action")) { event.preventDefault(); return; }
@@ -356,8 +357,6 @@ function TreeNode({
         }}
         onTouchEnd={cancelLongPress}
         onTouchCancel={cancelLongPress}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
         style={{
           position: "relative",
           display: "flex",
@@ -368,12 +367,6 @@ function TreeNode({
           height: 26,
           boxSizing: "border-box",
           cursor: "pointer",
-          // Same accent tint and ring as the chat drop zone.
-          background: node.isDir && dropTargetPath === node.fullPath
-            ? "color-mix(in srgb, var(--accent) 8%, transparent)"
-            : markPhase === "pending"
-            ? "color-mix(in srgb, var(--danger) 6%, transparent)"
-            : hovered ? "var(--bg-hover)" : isRevealed ? "var(--bg-selected)" : "transparent",
           transition: "background var(--motion-fast)",
           opacity: markPhase === "deleting" ? 0.5 : 1,
           outline: node.isDir && dropTargetPath === node.fullPath
@@ -400,16 +393,15 @@ function TreeNode({
             <SidebarChevronGlyph open={open} />
           </span>
         ) : (
-          <span className="sidebar-section-gutter" style={{ color: hovered || isRevealed ? "var(--text)" : "var(--text-muted)" }}>
+          <span className="sidebar-section-gutter file-tree-row-icon">
             {getFileIcon(node.name, 13)}
           </span>
         )}
         <FolderName
           type={FolderName === "button" ? "button" : undefined}
-          className={FolderName === "button" ? "file-list-folder-name" : undefined}
+          className={FolderName === "button" ? "file-list-folder-name file-tree-row-name" : "file-tree-row-name"}
           style={{
             fontSize: 12,
-            color: hovered || isRevealed ? "var(--text)" : "var(--text-muted)",
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
@@ -428,21 +420,16 @@ function TreeNode({
             <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--accent)" }} />
           </span>
         )}
-        {!hovered && !node.isDir && gitStatus && (
-          <GitStatusBadge status={gitStatus} t={t} />
+        {!node.isDir && gitStatus && (
+          <span className="file-tree-row-git">
+            <GitStatusBadge status={gitStatus} t={t} />
+          </span>
         )}
-        {!hovered && containsGitChanges && (
+        {containsGitChanges && (
           <span
+            className="file-tree-row-git file-tree-row-git-dot"
             title={t("files.containsChangedFiles")}
             aria-label={t("files.containsChangedFiles")}
-            style={{
-              width: 14,
-              height: 14,
-              flexShrink: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
           >
             <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--text-dim)" }} />
           </span>
@@ -453,7 +440,7 @@ function TreeNode({
           </svg>
         )}
         <span className="file-tree-row-actions">
-            {hovered && onAtMention && (
+            {onAtMention && (
               <button
                 type="button"
                 className="file-row-action"
@@ -467,7 +454,7 @@ function TreeNode({
                 <MentionIcon size={13} />
               </button>
             )}
-            {hovered && !node.isDir && (
+            {!node.isDir && (
               <a
                 draggable={false}
                 href={`/api/files/${encodeFilePathForApi(node.fullPath)}?type=download`}
@@ -541,7 +528,7 @@ function TreeNode({
       )}
     </div>
   );
-}
+});
 
 type OpenFileOptions = { sourceSessionId?: string | null; modeHint?: "diff"; cwd?: string; preview?: boolean };
 
@@ -803,6 +790,14 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     rememberExpandedPaths(cwd, [...next]);
   }, [cwd, expandedPaths]);
 
+  const handleToggleSearchExpanded = useCallback((fullPath: string, open: boolean) => {
+    setSearchExpanded((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(fullPath); else next.delete(fullPath);
+      return next;
+    });
+  }, []);
+
   const expandToDirectory = useCallback((directory: string) => {
     if (listMode) return;
     const root = normalizeFilePathSlashes(cwd).replace(/\/$/, "");
@@ -979,6 +974,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const staleTree = staleExplorerTree(tree, cwd, loading, error);
   const staleCwd = staleTree?.cwd;
   const staleExpanded = useMemo(() => staleCwd && !listMode ? new Set(readExpandedPaths(staleCwd)) : null, [staleCwd, listMode]);
+  const displayRoots = staleTree?.roots ?? roots;
+  const sortedDisplayRoots = useMemo(
+    () => sortFileTreeSiblings(displayRoots, nameDescending),
+    [displayRoots, nameDescending],
+  );
   const treeVisible = !hasSearchQuery;
   const canCollapse = treeVisible && expandedPaths.size > 0;
   useEffect(() => {
@@ -1342,13 +1342,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                     onOpenFile={onOpenFile}
                     onAtMention={onAtMention}
                     expandedPaths={searchExpanded}
-                    onToggleExpanded={(fullPath, open) => {
-                      setSearchExpanded((prev) => {
-                        const next = new Set(prev);
-                        if (open) next.add(fullPath); else next.delete(fullPath);
-                        return next;
-                      });
-                    }}
+                    onToggleExpanded={handleToggleSearchExpanded}
                     highlightedPaths={highlightedPaths}
                     dropTargetPath={dropTargetPath}
                     gitStatusByPath={gitStatusByPath}
@@ -1460,7 +1454,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           ) : (
             // Keyed by the listing's cwd: the old tree keeps its rows while stale, the new one fades in.
             <div key={staleTree?.cwd ?? cwd} className="file-tree-roots" inert={staleTree ? true : undefined}>
-            {sortFileTreeSiblings(staleTree?.roots ?? roots, nameDescending).map((node) => (
+            {sortedDisplayRoots.map((node) => (
               <TreeNode
                 key={node.fullPath}
                 node={node}

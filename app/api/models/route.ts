@@ -13,7 +13,7 @@ import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-acces
 import { collectProviderListingInputs, providerDisplayNames } from "@/lib/provider-listing-runtime";
 import { isRecord } from "@/lib/model-config-validation";
 import { readModelsConfig } from "@/lib/models-config-store";
-import { createModelsConfigServices } from "@/lib/model-config-services";
+import { getModelsConfigReadServices } from "@/lib/model-config-services";
 
 export const dynamic = "force-dynamic";
 
@@ -27,8 +27,8 @@ async function loadModels(cwd: string): Promise<ModelsData> {
   const thinkingLevels: Record<string, string[]> = {};
   const thinkingLevelMaps: Record<string, Record<string, string | null>> = {};
 
-  // Same services as the Models settings page: project trust gates a repository's extensions (#236).
-  const services = await createModelsConfigServices(cwd);
+  // Same cached read services as the Models settings page: project trust gates a repository's extensions (#236).
+  const services = await getModelsConfigReadServices(cwd);
   const definitions = readModelsConfig().providers;
   const providerNames = providerDisplayNames(await collectProviderListingInputs(services.modelRuntime), definitions);
   const definitionOrder = new Map<string, number>();

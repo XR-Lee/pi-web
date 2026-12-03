@@ -33,11 +33,46 @@ function picker(props, { fine = false } = {}) {
     useEffect() {}, useLayoutEffect() {}, useMemo: (fn) => fn(), useCallback: (fn) => fn,
   };
   const loaded = { exports: {} };
-  const fakeWindow = { innerHeight: 800, innerWidth: 1200, matchMedia: () => ({ matches: fine }) };
+  const listeners = new Map();
+  const fakeWindow = {
+    innerHeight: 800,
+    innerWidth: 1200,
+    matchMedia: () => ({ matches: fine }),
+    addEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener: (name, fn) => {
+      const list = listeners.get(name);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+  let effectCleanups = [];
+  let queuedEffects = [];
+  hooks.useEffect = (effect) => { queuedEffects.push(effect); };
+  const flushEffects = () => {
+    const pending = queuedEffects;
+    queuedEffects = [];
+    for (const cleanup of effectCleanups) cleanup?.();
+    effectCleanups = pending.map((effect) => effect()).filter((fn) => typeof fn === "function");
+  };
   const flyoutModule = { exports: {} };
   new Function("module", "exports", "window", compiledFlyout)(flyoutModule, flyoutModule.exports, fakeWindow);
-  const rect = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 26, left: 10, right: 210, width: 200 }) });
-  new Function("require", "module", "exports", "window", "document", compiled)(
+  const rect = (top) => ({
+    getBoundingClientRect: () => ({ top, bottom: top + 26, left: 10, right: 210, width: 200 }),
+    scrollIntoView() {},
+  });
+  const rafQueue = new Map();
+  let nextFrameId = 1;
+  const flushFrames = () => {
+    const callbacks = [...rafQueue.values()];
+    rafQueue.clear();
+    for (const cb of callbacks) cb();
+  };
+  new Function("require", "module", "exports", "window", "document", "requestAnimationFrame", "cancelAnimationFrame", compiled)(
     (name) => name === "react" ? hooks
       : name === "./MenuCheck" ? { MenuCheck: ({ checked }) => checked ? React.createElement("check") : null }
       : name === "@/lib/menu-flyout" ? flyoutModule.exports
@@ -45,7 +80,13 @@ function picker(props, { fine = false } = {}) {
       : name === "@/hooks/useI18n" ? { useI18n: () => ({ t: (key) => key }) }
       : jsxRuntime, loaded, loaded.exports,
     fakeWindow,
-    { getElementById: () => rect(300) },
+    {
+      getElementById: () => rect(300),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    (fn) => { const id = nextFrameId++; rafQueue.set(id, fn); return id; },
+    (id) => { rafQueue.delete(id); },
   );
   let tree;
   let focused = "trigger";
@@ -59,7 +100,10 @@ function picker(props, { fine = false } = {}) {
   }
   const render = () => {
     cursor = 0;
-    tree = loaded.exports.ModelSelector(props);
+    const component = typeof loaded.exports.ModelSelector === "function"
+      ? loaded.exports.ModelSelector
+      : loaded.exports.ModelSelector.type;
+    tree = component(props);
     button().props.ref.current = { focus: () => { focused = "trigger"; }, getBoundingClientRect: () => ({ top: 600, bottom: 634, left: 10, right: 210, width: 200 }) };
     const panel = visit(tree, (node) => node.props.className === "menu-surface is-scrolling")[0];
     if (panel) panel.props.ref.current = rect(200);
@@ -77,6 +121,14 @@ function picker(props, { fine = false } = {}) {
     label: () => button().props.children[1].props.children,
     level: () => button().props.children[2]?.props.children,
     render,
+    flushEffects,
+    resizeViewport: (width, height) => {
+      fakeWindow.innerWidth = width;
+      fakeWindow.innerHeight = height;
+      for (const fn of [...(listeners.get("resize") ?? [])]) fn();
+      flushFrames();
+      render();
+    },
     active: () => {
       const id = button().props["aria-activedescendant"];
       return visit(tree, (node) => node.props.id === id && node.props.role === "option")[0];
@@ -270,4 +322,19 @@ test("touchscreen laptops: a tap drills in even where a mouse is the primary poi
     .props.onClick({ stopPropagation() { stopped = true; }, nativeEvent: { pointerType: "mouse" } });
   assert.equal(stopped, false, "a mouse click passes through to pick the model");
   assert.deepEqual(calls.model, []);
+});
+
+test("viewport resize updates open menu placement even when trigger rect stays unchanged", () => {
+  const { state } = effortPicker({}, { fine: true });
+  state.click();
+  state.flushEffects();
+  state.render();
+  const before = state.find((node) => node.props.className === "menu-surface is-scrolling")[0].props.style;
+  assert.equal(before.maxHeight, 480);
+  state.resizeViewport(1200, 500);
+  const after = state.find((node) => node.props.className === "menu-surface is-scrolling")[0].props.style;
+  assert.equal(after.maxHeight, 300);
+  state.resizeViewport(1200, 360);
+  const shrunkAgain = state.find((node) => node.props.className === "menu-surface is-scrolling")[0].props.style;
+  assert.equal(shrunkAgain.maxHeight, 216);
 });

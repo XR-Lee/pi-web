@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { computeFlyoutStyle, hasFinePointer, isMousePointer, rectOf, type MenuRect } from "@/lib/menu-flyout";
 import { THINKING_LEVEL_LABELS } from "@/lib/thinking-levels";
@@ -58,7 +58,7 @@ function levelLabel(level: string): string {
   return THINKING_LEVEL_LABELS[level as keyof typeof THINKING_LEVEL_LABELS] ?? level;
 }
 
-export function ModelSelector({
+export const ModelSelector = memo(function ModelSelector({
   options,
   providerNames = {},
   value,
@@ -83,20 +83,22 @@ export function ModelSelector({
   const listboxId = useId();
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [anchorRect, setAnchorRect] = useState<MenuRect | null>(null);
+  const [anchorLayout, setAnchorLayout] = useState<{ rect: MenuRect; viewportWidth: number; viewportHeight: number } | null>(null);
   // The row whose effort list is open, beside the menu (`flyout`) or in its place.
   const [effort, setEffort] = useState<{ index: number; flyout: MenuRect | null; panel: MenuRect | null } | null>(null);
   const [effortActive, setEffortActive] = useState(-1);
   const locked = disabled || busy;
   const isValue = (option: ModelSelectorOption) => option.modelId === value?.modelId && option.provider === value?.provider;
   const sortedOptions = useMemo(() => [...options].sort(compareModelOptions), [options]);
-  const modelsByProvider: { provider: string; options: ModelSelectorOption[] }[] = [];
-
-  for (const option of sortedOptions) {
-    const group = modelsByProvider.at(-1);
-    if (group?.provider === option.provider) group.options.push(option);
-    else modelsByProvider.push({ provider: option.provider, options: [option] });
-  }
+  const modelsByProvider = useMemo(() => {
+    const groups: { provider: string; options: ModelSelectorOption[] }[] = [];
+    for (const option of sortedOptions) {
+      const group = groups.at(-1);
+      if (group?.provider === option.provider) group.options.push(option);
+      else groups.push({ provider: option.provider, options: [option] });
+    }
+    return groups;
+  }, [sortedOptions]);
 
   const valueOption = value ? options.find(isValue) ?? { ...value, name: value.modelId } : null;
   const currentName = selectedLabel ?? (valueOption
@@ -112,7 +114,10 @@ export function ModelSelector({
     () => (onClear ? [null, ...sortedOptions] : sortedOptions),
     [onClear, sortedOptions],
   );
-  const optionIndices = new Map(selectableOptions.map((option, index) => [option, index]));
+  const optionIndices = useMemo(
+    () => new Map(selectableOptions.map((option, index) => [option, index])),
+    [selectableOptions],
+  );
   const selectedIndex = selectableOptions.findIndex((option) => option !== null ? isValue(option) : !value);
   const activeOptionIndex = activeIndex >= 0 && selectableOptions.length
     ? Math.min(activeIndex, selectableOptions.length - 1)
@@ -126,7 +131,21 @@ export function ModelSelector({
 
   const updateAnchor = useCallback(() => {
     const rect = rectOf(buttonRef.current);
-    if (rect) setAnchorRect(rect);
+    if (!rect) return;
+    const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
+    const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+    setAnchorLayout((previous) => (
+      previous
+      && previous.viewportWidth === viewportWidth
+      && previous.viewportHeight === viewportHeight
+      && previous.rect.top === rect.top
+      && previous.rect.left === rect.left
+      && previous.rect.right === rect.right
+      && previous.rect.bottom === rect.bottom
+      && previous.rect.width === rect.width
+        ? previous
+        : { rect, viewportWidth, viewportHeight }
+    ));
   }, []);
 
   /** Beside the menu (`flyout`) for a mouse, in its place for touch. */
@@ -148,6 +167,7 @@ export function ModelSelector({
   };
 
   useEffect(() => {
+    if (!open) return;
     const handleOutsideClick = (event: MouseEvent) => {
       const target = event.target as Node;
       if (
@@ -160,7 +180,7 @@ export function ModelSelector({
     };
     document.addEventListener("mousedown", handleOutsideClick);
     return () => document.removeEventListener("mousedown", handleOutsideClick);
-  }, []);
+  }, [open]);
 
   useEffect(() => {
     if (!locked) return;
@@ -170,16 +190,28 @@ export function ModelSelector({
   useEffect(() => {
     if (!open) return;
     updateAnchor();
+    let frame = 0;
+    const scheduleUpdate = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; updateAnchor(); });
+    };
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && (panelRef.current?.contains(target) || flyoutRef.current?.contains(target))) {
+        return;
+      }
+      scheduleUpdate();
+    };
     const viewport = window.visualViewport;
-    window.addEventListener("scroll", updateAnchor, true);
-    window.addEventListener("resize", updateAnchor);
-    viewport?.addEventListener("scroll", updateAnchor);
-    viewport?.addEventListener("resize", updateAnchor);
+    window.addEventListener("scroll", handleScroll, true);
+    window.addEventListener("resize", scheduleUpdate);
+    viewport?.addEventListener("scroll", scheduleUpdate);
+    viewport?.addEventListener("resize", scheduleUpdate);
     return () => {
-      window.removeEventListener("scroll", updateAnchor, true);
-      window.removeEventListener("resize", updateAnchor);
-      viewport?.removeEventListener("scroll", updateAnchor);
-      viewport?.removeEventListener("resize", updateAnchor);
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", handleScroll, true);
+      window.removeEventListener("resize", scheduleUpdate);
+      viewport?.removeEventListener("scroll", scheduleUpdate);
+      viewport?.removeEventListener("resize", scheduleUpdate);
     };
   }, [open, updateAnchor]);
 
@@ -350,9 +382,8 @@ export function ModelSelector({
         )}
       </button>
 
-      {open && anchorRect && (() => {
-        const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
-        const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
+      {open && anchorLayout && (() => {
+        const { rect: anchorRect, viewportHeight, viewportWidth } = anchorLayout;
         const spaceAbove = anchorRect.top - 8;
         const spaceBelow = viewportHeight - anchorRect.bottom - 8;
         const openAbove = placement === "up" || spaceAbove > spaceBelow;
@@ -488,7 +519,7 @@ export function ModelSelector({
       })()}
     </div>
   );
-}
+});
 
 function ModelOptionButton({ id, active, highlighted, label, level, hasEffort = false, onActive, onEffort, onClick }: {
   id: string;

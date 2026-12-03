@@ -272,10 +272,19 @@ export function formatMessageCost(cost: number): string {
   return cost > 0 ? `$${cost.toFixed(cost < 0.01 ? 4 : 2)}` : "";
 }
 
+const completedPartitionCache = new WeakMap<
+  AssistantMessage,
+  { processMessage: AssistantMessage | null; answerMessage: AssistantMessage | null }
+>();
+
 export function partitionAssistantMessage(
   message: AssistantMessage,
   options: DisplayOptions = {},
 ): { processMessage: AssistantMessage | null; answerMessage: AssistantMessage | null } {
+  if (!options.isStreaming) {
+    const cached = completedPartitionCache.get(message);
+    if (cached) return cached;
+  }
   const split = splitFinalAssistantBlocks(message, options);
   const hasTrailingAnswer = hasTrailingFinalAnswer(message, options);
   const hasError = Boolean(getAssistantErrorMessage(message, options));
@@ -294,5 +303,7 @@ export function partitionAssistantMessage(
         omitAbort: aborted && Boolean(answerMessage),
       })
     : null;
-  return { processMessage, answerMessage };
+  const result = { processMessage, answerMessage };
+  if (!options.isStreaming) completedPartitionCache.set(message, result);
+  return result;
 }

@@ -17,16 +17,54 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const NEGATIVE_CRON_CACHE_CAP_MS = 60_000;
+
+let scheduledRoutinesCache:
+  | { fingerprint: string; validFromMs: number; expiresAtMs: number; items: readonly { cwd: string; name: string }[] }
+  | undefined;
+
 /** Names of the routines that will run on their own, by project key (the sidebar's project glyph). */
 async function scheduledRoutinesByProject(now: Date): Promise<Record<string, string[]>> {
   const byProject: Record<string, string[]> = {};
-  let routines;
-  try { routines = new RoutineStore().list(); } catch { return byProject; } // A corrupt file must not stop the poll.
-  for (const routine of routines) {
-    if (!nextRunAt(routine, now)) continue; // paused, manual or over
-    // resolveProject is cached, so a poll does not run git for every routine.
-    const key = projectIdentityKey((await resolveProject(routine.target.cwd)).projectRoot);
-    (byProject[key] ??= []).push(routine.name);
+  let snapshot: ReturnType<RoutineStore["listScheduledInputs"]>;
+  try { snapshot = new RoutineStore().listScheduledInputs(); } catch { return byProject; } // A corrupt file must not stop the poll.
+  const nowMs = now.getTime();
+  let scheduled = scheduledRoutinesCache
+    && scheduledRoutinesCache.fingerprint === snapshot.fingerprint
+    && nowMs >= scheduledRoutinesCache.validFromMs
+    && nowMs < scheduledRoutinesCache.expiresAtMs
+    ? scheduledRoutinesCache.items
+    : undefined;
+  if (!scheduled) {
+    const items: { cwd: string; name: string }[] = [];
+    let earliestNextMs = Infinity;
+    let hasUnmatchedEnabledCron = false;
+    for (const routine of snapshot.routines) {
+      if (!routine.enabled) continue;
+      const next = nextRunAt(routine, now);
+      if (!next) {
+        // `nextRuns` uses a bounded scan limit, so an enabled cron returning null is not proof of "never".
+        if (routine.schedule.kind === "cron") hasUnmatchedEnabledCron = true;
+        continue; // paused, manual or over
+      }
+      const nextMs = next.getTime();
+      if (nextMs < earliestNextMs) earliestNextMs = nextMs;
+      items.push({ cwd: routine.cwd, name: routine.name });
+    }
+    scheduled = items;
+    scheduledRoutinesCache = {
+      fingerprint: snapshot.fingerprint,
+      validFromMs: nowMs,
+      expiresAtMs: hasUnmatchedEnabledCron
+        ? Math.min(earliestNextMs, nowMs + NEGATIVE_CRON_CACHE_CAP_MS)
+        : earliestNextMs,
+      items,
+    };
+  }
+  for (const item of scheduled) {
+    // resolveProject is cached (and invalidated on worktree changes), so a poll does not run git for every routine.
+    const key = projectIdentityKey((await resolveProject(item.cwd)).projectRoot);
+    (byProject[key] ??= []).push(item.name);
   }
   return byProject;
 }

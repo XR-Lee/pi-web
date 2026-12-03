@@ -797,8 +797,8 @@ test("keeps the model listbox keyboard and ARIA contract explicit", () => {
   assert.match(source, /event\.key === "Home" \|\| event\.key === "End"/);
   assert.match(source, /event\.key === "Enter" \|\| event\.key === " "/);
   assert.match(source, /event\.key === "Escape" && open/);
-  assert.match(source, /window\.addEventListener\("scroll", updateAnchor, true\)/);
-  assert.match(source, /window\.addEventListener\("resize", updateAnchor\)/);
+  assert.match(source, /window\.addEventListener\("scroll", handleScroll, true\)/);
+  assert.match(source, /window\.addEventListener\("resize", scheduleUpdate\)/);
   assert.match(source, /id=\{listboxId\}/);
   assert.match(source, /id=\{`\$\{listboxId\}-option-/);
   assert.match(source, /activeOptionId/);

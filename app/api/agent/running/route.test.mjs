@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-const { GET, POST } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("./route.ts");
+const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+const { GET, POST } = await jiti.import("./route.ts");
+const { RoutineStore } = await jiti.import("@/lib/routines.ts");
+const { projectIdentityKey } = await jiti.import("@/lib/project-identity.ts");
 
 test("running poll shares server-clock reads for both panes, never reads active runs and validates input", async (t) => {
   const agentDir = await mkdtemp(join(tmpdir(), "running-reads-"));
@@ -104,4 +107,100 @@ test("read versions suppress unchanged payloads independently for each browser a
   assert.deepEqual(removed.readAt, {}, "external deletion must be sent explicitly, not mistaken for omission");
   assert.notEqual(removed.readAtVersion, changed.readAtVersion);
   assert.equal((await post({ readSessionIds: ["root"], observedAt: now, readAtVersion: {} })).status, 400);
+});
+
+test("scheduled routine cache expires on once fire time, invalidates on file edits, and caps unmatched enabled cron", async (t) => {
+  const agentDir = await mkdtemp(join(tmpdir(), "running-routines-"));
+  const projectDir = await mkdtemp(join(tmpdir(), "running-routine-proj-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const registry = globalThis.__piSessions;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  globalThis.__piSessions = new Map();
+  delete globalThis[Symbol.for("pi-web:completion-snapshot")];
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    globalThis.__piSessions = registry;
+    delete globalThis[Symbol.for("pi-web:completion-snapshot")];
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  });
+
+  // 2026-06-01 09:00:00 local wall time; once fires at 09:01:00 local wall time.
+  const baseDate = new Date(2026, 5, 1, 9, 0, 0, 0);
+  let now = baseDate.getTime();
+  t.mock.method(Date, "now", () => now);
+  const key = projectIdentityKey(projectDir);
+  const poll = async () => (await GET(new Request("http://localhost/api/agent/running"))).json();
+
+  // Missing routines file returns empty and caches cleanly.
+  assert.deepEqual(new RoutineStore().listScheduledInputs(), { fingerprint: "missing", routines: [] });
+  assert.deepEqual((await poll()).routineProjects, {});
+
+  const store = new RoutineStore();
+  const baseRoutine = (overrides) => ({
+    id: "r1",
+    name: "One shot",
+    prompt: "Run once",
+    enabled: true,
+    timeoutMinutes: 30,
+    schedule: { kind: "once", at: "2026-06-01T09:01" },
+    target: { kind: "new_session", cwd: projectDir },
+    createdAt: baseDate.toISOString(),
+    updatedAt: baseDate.toISOString(),
+    runs: [],
+    ...overrides,
+  });
+  const writeRoutines = async (routines) => {
+    await mkdir(join(agentDir, "pi-web"), { recursive: true });
+    await writeFile(`${store.path}.tmp`, JSON.stringify({ version: 1, routines }));
+    await rename(`${store.path}.tmp`, store.path);
+  };
+
+  await writeRoutines([
+    baseRoutine({ id: "once", name: "Once", schedule: { kind: "once", at: "2026-06-01T09:01" } }),
+    baseRoutine({ id: "daily", name: "Daily", schedule: { kind: "cron", exprs: ["0 10 * * *"] } }),
+  ]);
+
+  // Repeated listScheduledInputs() reuses the cached projection array on unchanged files.
+  const snap1 = store.listScheduledInputs();
+  const snap2 = store.listScheduledInputs();
+  assert.equal(snap1.routines, snap2.routines);
+
+  assert.deepEqual((await poll()).routineProjects, { [key]: ["Once", "Daily"] });
+  // Still before 09:01:00 -> cache stays valid.
+  now = new Date(2026, 5, 1, 9, 0, 30, 0).getTime();
+  assert.deepEqual((await poll()).routineProjects, { [key]: ["Once", "Daily"] });
+  // Reaching 09:01:00 expires the cache at earliestNextMs so the one-shot routine drops out.
+  now = new Date(2026, 5, 1, 9, 1, 0, 0).getTime();
+  assert.deepEqual((await poll()).routineProjects, { [key]: ["Daily"] });
+
+  // External file edit invalidates immediately via fingerprint before 10:00:00.
+  await writeRoutines([
+    baseRoutine({ id: "daily", name: "Daily", enabled: false, schedule: { kind: "cron", exprs: ["0 10 * * *"] } }),
+  ]);
+  assert.notEqual(store.listScheduledInputs().routines, snap1.routines);
+  assert.deepEqual((await poll()).routineProjects, {});
+
+  // Unmatched enabled cron (20,001 minute slots before anchor) caps negative cache at exactly 60 s.
+  const targetMidnight = new Date(2026, 5, 15, 0, 0, 0, 0);
+  const justOutsideHorizon = targetMidnight.getTime() - 20_000 * 60_000 - 30_000; // June 1 02:39:30 local
+  await writeRoutines([
+    baseRoutine({
+      id: "far-cron",
+      name: "Far Cron",
+      schedule: { kind: "cron", exprs: ["* * * * *"], repeat: { every: 14, unit: "day", anchor: targetMidnight.toISOString() } },
+    }),
+  ]);
+  now = justOutsideHorizon;
+  assert.deepEqual((await poll()).routineProjects, {});
+  // At +59 s (02:40:29), the target is already within the 20,000-slot horizon, but the 60 s cache is still valid.
+  now = justOutsideHorizon + 59_000;
+  assert.deepEqual((await poll()).routineProjects, {});
+  // At +60 s (02:40:30), the negative-cron cap expires and recomputes immediately.
+  now = justOutsideHorizon + 60_000;
+  assert.deepEqual((await poll()).routineProjects, { [key]: ["Far Cron"] });
+
+  // Deleting the file clears scheduled routines.
+  await rm(store.path);
+  assert.deepEqual((await poll()).routineProjects, {});
 });

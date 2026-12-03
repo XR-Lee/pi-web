@@ -237,13 +237,32 @@ export function scheduleFromDraft(draft: ScheduleDraft, timeZone?: string, now =
 
 // ---------- occurrences ----------
 
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getZonedFormatter(timeZone: string | undefined): Intl.DateTimeFormat {
+  const key = timeZone ?? "";
+  let formatter = zonedFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone, year: "numeric", month: "numeric", day: "numeric", hourCycle: "h23",
+    });
+    zonedFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
 /** Calendar fields of `date` in `timeZone` (server-local when undefined). */
 function zoned(date: Date, timeZone: string | undefined) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone, year: "numeric", month: "numeric", day: "numeric", hourCycle: "h23",
-  }).formatToParts(date);
-  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value);
-  return { year: get("year"), month: get("month"), day: get("day") };
+  const parts = getZonedFormatter(timeZone).formatToParts(date);
+  let year = Number.NaN;
+  let month = Number.NaN;
+  let day = Number.NaN;
+  for (const part of parts) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+  }
+  return { year, month, day };
 }
 
 const dayNumber = (date: Date, timeZone: string | undefined) => {

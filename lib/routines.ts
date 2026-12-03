@@ -230,7 +230,7 @@ export function parseRoutineMemory(value: unknown): string {
 
 // ---------- scheduling (pure) ----------
 
-export function nextRunAt(routine: Routine, now: Date): Date | null {
+export function nextRunAt(routine: Pick<Routine, "enabled" | "schedule">, now: Date): Date | null {
   if (!routine.enabled) return null;
   return nextRuns(routine.schedule, undefined, 1, now)[0] ?? null;
 }
@@ -349,7 +349,19 @@ export interface RoutineStoreOptions {
   isPidAlive?: (pid: number | undefined) => boolean;
 }
 
-let listCache: { path: string; fingerprint: string; state: RoutinesFile } | undefined;
+type ScheduledRoutineInput = {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly schedule: Routine["schedule"];
+  readonly cwd: string;
+};
+
+let listCache: {
+  path: string;
+  fingerprint: string;
+  state: RoutinesFile;
+  scheduledInputs?: readonly ScheduledRoutineInput[];
+} | undefined;
 
 export class RoutineStore {
   readonly path: string;
@@ -360,17 +372,42 @@ export class RoutineStore {
     this.isAlive = options.isPidAlive ?? isPidAlive;
   }
 
-  /** Read-only snapshot; orphaned runs are shown as failed without a write. */
-  list(): Routine[] {
+  private loadCachedFile(): NonNullable<typeof listCache> | null {
     const stat = statSync(this.path, { throwIfNoEntry: false });
-    if (!stat) return [];
+    if (!stat) return null;
     const fingerprint = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(":");
     if (listCache?.path !== this.path || listCache.fingerprint !== fingerprint) {
       listCache = { path: this.path, fingerprint, state: migrate(loadFile(this.path)) };
     }
-    const state = structuredClone(listCache.state);
+    return listCache;
+  }
+
+  /** Read-only snapshot; orphaned runs are shown as failed without a write. */
+  list(): Routine[] {
+    const cached = this.loadCachedFile();
+    if (!cached) return [];
+    const state = structuredClone(cached.state);
     settleOrphans(state, this.isAlive);
     return state.routines;
+  }
+
+  /** Zero-clone read-only schedule inputs for hot polls (never exposes mutable cached Routine objects). */
+  listScheduledInputs(): {
+    fingerprint: string;
+    routines: readonly ScheduledRoutineInput[];
+  } {
+    const cached = this.loadCachedFile();
+    if (!cached) return { fingerprint: "missing", routines: [] };
+    cached.scheduledInputs ??= cached.state.routines.map((routine) => ({
+      name: routine.name,
+      enabled: routine.enabled,
+      schedule: routine.schedule,
+      cwd: routine.target.cwd,
+    }));
+    return {
+      fingerprint: `${this.path}\0${cached.fingerprint}`,
+      routines: cached.scheduledInputs,
+    };
   }
 
   /** Settings › General: the default for the routines tools in every project. Off unless switched on. */

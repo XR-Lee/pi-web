@@ -32,65 +32,73 @@ const SESSION_RESULT_MAX_BYTES = 256 * 1024;
 /** Bounded tail read used to detect writes made by another process. */
 const SESSION_TAIL_PROBE_BYTES = 64 * 1024;
 
+function readBoundedLinesFromFd(
+  fd: number,
+  maxBytes: number,
+  maxLines: number,
+  startPosition = 0,
+): { lines: string[]; nextPosition: number; reachedEof: boolean } {
+  const chunks: Buffer[] = [];
+  let position = startPosition;
+  let newlineCount = 0;
+  let reachedEof = false;
+
+  while (position < maxBytes && newlineCount < maxLines) {
+    const buffer = Buffer.allocUnsafe(Math.min(4096, maxBytes - position));
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
+    if (bytesRead === 0) {
+      reachedEof = true;
+      break;
+    }
+    const data = buffer.subarray(0, bytesRead);
+    let end = data.length;
+    for (let index = 0; index < data.length; index += 1) {
+      if (data[index] !== 0x0a) continue;
+      newlineCount += 1;
+      if (newlineCount === maxLines) {
+        end = index + 1;
+        break;
+      }
+    }
+    position += end;
+    chunks.push(data.subarray(0, end));
+  }
+
+  const source = Buffer.concat(chunks).toString("utf8");
+  const lines = source.split("\n");
+  if (!reachedEof && !source.endsWith("\n")) lines.pop();
+  if (lines.at(-1) === "") lines.pop();
+  return {
+    lines: lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line),
+    nextPosition: position,
+    reachedEof,
+  };
+}
+
 function readBoundedLines(filePath: string, maxBytes: number, maxLines: number): string[] {
   const fd = openSync(filePath, "r");
   try {
-    const chunks: Buffer[] = [];
-    let position = 0;
-    let newlineCount = 0;
-    let reachedEof = false;
-
-    while (position < maxBytes && newlineCount < maxLines) {
-      const buffer = Buffer.allocUnsafe(Math.min(4096, maxBytes - position));
-      const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
-      if (bytesRead === 0) {
-        reachedEof = true;
-        break;
-      }
-      position += bytesRead;
-      const data = buffer.subarray(0, bytesRead);
-      let end = data.length;
-      for (let index = 0; index < data.length; index += 1) {
-        if (data[index] !== 0x0a) continue;
-        newlineCount += 1;
-        if (newlineCount === maxLines) {
-          end = index + 1;
-          break;
-        }
-      }
-      chunks.push(data.subarray(0, end));
-    }
-
-    const source = Buffer.concat(chunks).toString("utf8");
-    const lines = source.split("\n");
-    if (!reachedEof && !source.endsWith("\n")) lines.pop();
-    if (lines.at(-1) === "") lines.pop();
-    return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
+    return readBoundedLinesFromFd(fd, maxBytes, maxLines).lines;
   } finally {
     closeSync(fd);
   }
 }
 
-function readBoundedTailLines(filePath: string, maxBytes: number): string[] {
-  const fd = openSync(filePath, "r");
-  try {
-    const fileSize = fstatSync(fd).size;
-    const start = Math.max(0, fileSize - maxBytes);
-    const buffer = Buffer.allocUnsafe(fileSize - start);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, start);
-    if (bytesRead === 0) return [];
+function readBoundedTailLinesFromFd(fd: number, maxBytes: number): string[] {
+  const fileSize = fstatSync(fd).size;
+  const start = Math.max(0, fileSize - maxBytes);
+  const buffer = Buffer.allocUnsafe(fileSize - start);
+  const bytesRead = readSync(fd, buffer, 0, buffer.length, start);
+  if (bytesRead === 0) return [];
 
-    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-    if (start > 0) {
-      const previousByte = Buffer.allocUnsafe(1);
-      readSync(fd, previousByte, 0, 1, start - 1);
-      if (previousByte[0] !== 0x0a) lines.shift();
-    }
-    if (lines.at(-1) === "") lines.pop();
-    return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
-  } finally {
-    closeSync(fd);
+  const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+  if (start > 0) {
+    const previousByte = Buffer.allocUnsafe(1);
+    readSync(fd, previousByte, 0, 1, start - 1);
+    if (previousByte[0] !== 0x0a) lines.shift();
   }
+  if (lines.at(-1) === "") lines.pop();
+  return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
 }
 
 function parseSessionEntries(lines: readonly string[]): SessionEntry[] {
@@ -105,20 +113,32 @@ function parseSessionEntries(lines: readonly string[]): SessionEntry[] {
 }
 
 function readSessionRelationEntries(filePath: string): SessionEntry[] {
-  const prefixEntries = parseSessionEntries(
-    readBoundedLines(filePath, SESSION_RELATION_MAX_BYTES, SESSION_RELATION_MAX_LINES).slice(1),
-  );
-  const isSubagent = prefixEntries.some((entry) => (
-    entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE
-  ));
-  if (!isSubagent) return prefixEntries;
+  const fd = openSync(filePath, "r");
+  try {
+    // Single open: read only the 2-line prefix first so ordinary forks never overread;
+    // continue from the exact byte offset on the same fd only for subagents.
+    const prefix = readBoundedLinesFromFd(fd, SESSION_RELATION_MAX_BYTES, SESSION_RELATION_MAX_LINES);
+    const prefixEntries = parseSessionEntries(prefix.lines.slice(1));
+    const isSubagent = prefixEntries.some((entry) => (
+      entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE
+    ));
+    if (!isSubagent) return prefixEntries;
 
-  // Bounded head + tail, never the whole file: a cold list build reaches every
-  // subagent row (hundreds of files, some tens of MB).
-  return [
-    ...parseSessionEntries(readBoundedLines(filePath, SESSION_RELATION_MAX_BYTES, SUBAGENT_SETTINGS_HEAD_LINES).slice(1)),
-    ...parseSessionEntries(readBoundedTailLines(filePath, SESSION_RESULT_MAX_BYTES)),
-  ];
+    const remainingLines = Math.max(0, SUBAGENT_SETTINGS_HEAD_LINES - prefix.lines.length);
+    const moreHead = !prefix.reachedEof && remainingLines > 0 && prefix.nextPosition < SESSION_RELATION_MAX_BYTES
+      ? readBoundedLinesFromFd(fd, SESSION_RELATION_MAX_BYTES, remainingLines, prefix.nextPosition).lines
+      : [];
+
+    // Bounded head + tail, never the whole file: a cold list build reaches every
+    // subagent row (hundreds of files, some tens of MB).
+    return [
+      ...prefixEntries,
+      ...parseSessionEntries(moreHead),
+      ...parseSessionEntries(readBoundedTailLinesFromFd(fd, SESSION_RESULT_MAX_BYTES)),
+    ];
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
@@ -216,7 +236,9 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
   const sessions = scanned.map((s) => {
     cacheSessionPath(s.id, s.path);
     const originSessionId = s.parentSessionPath ? pathToId.get(sessionPathKey(s.parentSessionPath)) : undefined;
-    const { subagent, model, thinkingLevel } = s.parentSessionPath ? readScannedRelation(s) : { subagent: null };
+    const { subagent, model, thinkingLevel } = s.parentSessionPath && !s.sideParentSessionId
+      ? readScannedRelation(s)
+      : { subagent: null };
     return {
       path: s.path,
       id: s.id,
@@ -683,9 +705,7 @@ export function getLatestModelChange(entries: SessionEntry[]): SessionContext["m
   return null;
 }
 
-function getSessionSettings(entries: SessionEntry[], leafId?: string | null): Pick<SessionContext, "thinkingLevel" | "model"> {
-  if (leafId === null) return { thinkingLevel: "off", model: null };
-  const branch = sliceActiveBranch(entries, leafId ?? null, entries.length);
+function getSessionSettingsFromBranch(branch: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
   let thinkingLevel: string | undefined;
   let responseModel: SessionContext["model"] | undefined;
 
@@ -708,6 +728,38 @@ function getSessionSettings(entries: SessionEntry[], leafId?: string | null): Pi
   };
 }
 
+function resolveBranchEntries(
+  entries: SessionEntry[],
+  leafId: string | null,
+): { byId: Map<string, SessionEntry>; chain: SessionEntry[] } {
+  const byId = new Map<string, SessionEntry>();
+  for (const e of entries) byId.set(e.id, e);
+  const leaf = leafId ? byId.get(leafId) : entries[entries.length - 1];
+  if (!leaf) return { byId, chain: [] };
+  const chain: SessionEntry[] = [];
+  let current: SessionEntry | undefined = leaf;
+  while (current) {
+    chain.push(current);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  chain.reverse();
+  return { byId, chain };
+}
+
+function sliceBranchTail(chain: SessionEntry[], tail: number): SessionEntry[] {
+  if (tail <= 0 || tail >= chain.length) return chain;
+  const shapes = chain.map(sessionGroupMessage);
+  const boundaries = getMessageGroupBoundaries(shapes);
+  const minStart = Math.max(0, chain.length - Math.max(tail, SESSION_TAIL_ANCHOR_LIMIT));
+  let start = Math.max(0, chain.length - tail);
+  while (start > minStart && !boundaries.has(start)) start--;
+  if (boundaries.has(start) && !isMessageGroupBoundary(shapes[start])) {
+    // A custom at the page start cannot infer its boundary without the preceding reply.
+    while (start > minStart && shapes[start].role !== "assistant") start--;
+  }
+  return chain.slice(start);
+}
+
 export interface BuildSessionContextOptions {
   deferThinking?: boolean;
   deferToolResultImages?: boolean;
@@ -727,9 +779,12 @@ export function buildSessionContext(
   const { tail, excludeLeaf } = options;
   // History pages retain the original branch order, including compacted messages.
   // SDK context filtering can drop a page's messages when firstKeptEntryId is outside it.
-  const sliced = leafId === null ? [] : sliceActiveBranch(
-    entries, leafId ?? null, tail && tail > 0 ? tail : entries.length, excludeLeaf,
-  );
+  const resolved = leafId === null ? null : resolveBranchEntries(entries, leafId ?? null);
+  const fullChain = resolved?.chain ?? [];
+  const pageChain = excludeLeaf ? fullChain.slice(0, -1) : fullChain;
+  const sliced = leafId === null
+    ? []
+    : sliceBranchTail(pageChain, tail && tail > 0 ? tail : pageChain.length);
   const hasMore = Boolean(tail && tail > 0 && sliced[0]?.parentId);
 
   // Convert messages and their IDs together to keep fork/navigation targets aligned.
@@ -739,7 +794,7 @@ export function buildSessionContext(
   const timingByAt = timingCallsByAt(entries);
   // A routine run appends its marker right before its prompt: label that user message. Any other
   // message first means the run sent none (e.g. a command). A page can start at the prompt itself.
-  let routineRun = hasMore ? routineRunBefore(entries, sliced[0]!, options, timingByAt) : undefined;
+  let routineRun = hasMore && resolved ? routineRunBefore(resolved.byId, sliced[0]!, options, timingByAt) : undefined;
   for (const entry of sliced) {
     if (entry.type === "usage" && entry.kind === CACHE_KEEPALIVE_USAGE_KIND) {
       const { message, merged } = foldCacheWarm(messages.at(-1), entry);
@@ -775,7 +830,7 @@ export function buildSessionContext(
     entryIds,
     oldestEntryId: sliced[0]?.id ?? null,
     hasMore,
-    ...getSessionSettings(entries, leafId),
+    ...(leafId === null ? { thinkingLevel: "off", model: null } : getSessionSettingsFromBranch(fullChain)),
   };
 }
 
@@ -847,12 +902,11 @@ const SESSION_TAIL_ANCHOR_LIMIT = 1000;
 
 /** The routine marker still waiting for a user message when a page starts at `first`. */
 function routineRunBefore(
-  entries: SessionEntry[],
+  byId: ReadonlyMap<string, SessionEntry>,
   first: SessionEntry,
   options: BuildSessionContextOptions,
   timingByAt: ReadonlyMap<number, TimingCall>,
 ): RoutineRunTag | undefined {
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
   for (let entry = first.parentId ? byId.get(first.parentId) : undefined; entry; entry = entry.parentId ? byId.get(entry.parentId) : undefined) {
     const tag = routineRunTagOfEntry(entry);
     if (tag) return tag;
@@ -874,31 +928,12 @@ export function sliceActiveBranch(
   excludeLeaf = false,
 ): SessionEntry[] {
   if (tail <= 0) return entries;
-  const byId = new Map<string, SessionEntry>();
-  for (const e of entries) byId.set(e.id, e);
-
-  let leaf = leafId ? byId.get(leafId) : entries[entries.length - 1];
+  const { chain } = resolveBranchEntries(entries, leafId);
   // Pagination: `before` is the oldest entry already loaded, so the next page
   // must start at its parent to avoid duplicating `before` when prepended.
-  if (excludeLeaf) leaf = leaf?.parentId ? byId.get(leaf.parentId) : undefined;
-  if (!leaf) return [];
-  const chain: SessionEntry[] = [];
-  let current: SessionEntry | undefined = leaf;
-  while (current) {
-    chain.push(current);
-    current = current.parentId ? byId.get(current.parentId) : undefined;
-  }
-  chain.reverse();
-  const shapes = chain.map(sessionGroupMessage);
-  const boundaries = getMessageGroupBoundaries(shapes);
-  const minStart = Math.max(0, chain.length - Math.max(tail, SESSION_TAIL_ANCHOR_LIMIT));
-  let start = Math.max(0, chain.length - tail);
-  while (start > minStart && !boundaries.has(start)) start--;
-  if (boundaries.has(start) && !isMessageGroupBoundary(shapes[start])) {
-    // A custom at the page start cannot infer its boundary without the preceding reply.
-    while (start > minStart && shapes[start].role !== "assistant") start--;
-  }
-  return chain.slice(start);
+  const activeChain = excludeLeaf ? chain.slice(0, -1) : chain;
+  if (activeChain.length === 0) return [];
+  return sliceBranchTail(activeChain, tail);
 }
 function parseEntryTimestamp(timestamp: string): number | undefined {
   const parsed = Date.parse(timestamp);

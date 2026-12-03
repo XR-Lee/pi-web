@@ -654,6 +654,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     );
   }, [composerDraftKey, restoreSubmission]);
 
+  const hasSessionStatsOverride = Boolean(sessionStatsOverride);
+  const mergedSessionStats = useMemo(() => {
+    if (hasSessionStatsOverride) return null;
+    const fileStats = data?.stats;
+    const stats = mergeSessionStats(fileStats, data?.context.messages ?? [], messages);
+    if (stats.tokens.total === 0 && messages.length === 0 && !fileStats) return null;
+    return stats;
+  }, [hasSessionStatsOverride, data?.stats, data?.context.messages, messages]);
+
   const sessionStats = useMemo(() => {
     const liveMs = liveActiveTime?.sessionId === data?.sessionId ? liveActiveTime?.value : undefined;
     // Either read can lead (streaming vs. a snapshot reload after compaction).
@@ -666,18 +675,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         ...(contextUsage ? { contextUsage } : {}),
       };
     }
-    const fileStats = data?.stats;
-    const stats = mergeSessionStats(fileStats, data?.context.messages ?? [], messages);
-    if (stats.tokens.total === 0 && messages.length === 0 && !fileStats) return null;
+    if (!mergedSessionStats) return null;
     return {
       sessionFile: data?.filePath || undefined,
       sessionId: sessionIdRef.current ?? session?.id ?? "",
       sessionName: session?.name,
-      ...stats,
+      ...mergedSessionStats,
       totalActiveMs,
       ...(contextUsage ? { contextUsage } : {}),
     } satisfies SessionStatsInfo;
-  }, [messages, sessionStatsOverride, contextUsage, liveActiveTime, data?.sessionId, data?.context.messages, data?.filePath, data?.totalActiveMs, data?.stats, session?.id, session?.name]);
+  }, [mergedSessionStats, sessionStatsOverride, contextUsage, liveActiveTime, data?.sessionId, data?.filePath, data?.totalActiveMs, session?.id, session?.name]);
 
   const applyContextUsage = useCallback((next: ContextUsage | null | undefined, sid: string, runId: number, requestId: number, totalActiveMs?: number) => {
     if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
@@ -3108,6 +3115,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     onBranchDataChange(data?.tree ?? [], activeLeafId, sessionEnded ? undefined : handleLeafChange);
   }, [data?.tree, activeLeafId, handleLeafChange, onBranchDataChange, sessionEnded]);
 
+  const hasMessages = messages.length > 0;
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -3116,7 +3124,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return () => {
       container.removeEventListener("scroll", handleScrollPositionChange);
     };
-  }, [messages.length, loading, handleScrollPositionChange]);
+  }, [hasMessages, loading, handleScrollPositionChange]);
 
   useLayoutEffect(() => {
     if (messages.length > 0) {

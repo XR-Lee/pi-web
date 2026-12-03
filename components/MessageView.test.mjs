@@ -1066,3 +1066,37 @@ test("completed agy_edit falls back to recorded multi-edit hunks when ACP suppli
   assert.match(html, /add-me/);
   assert.match(html, /diff omitted: 50000 chars/);
 });
+
+test("collapsed ToolCallBlock keeps command copyable while expanded view shows full multi-block results and streamed patches", () => {
+  const bashProps = {
+    block: { type: "toolCall", toolCallId: "b1", toolName: "bash", input: { command: "echo secret-cmd" } },
+    result: {
+      role: "toolResult",
+      toolCallId: "b1",
+      content: [{ type: "text", text: "first line" }, { type: "text", text: "second line" }],
+      isError: false,
+    },
+  };
+  const folded = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, bashProps)));
+  assert.match(folded, /Copy command/);
+  assert.doesNotMatch(folded, /first line/);
+  assert.doesNotMatch(folded, /second line/);
+
+  const expanded = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, { ...bashProps, defaultExpanded: true })));
+  assert.match(expanded, /first line/);
+  assert.match(expanded, /second line/);
+
+  const patchBlock = {
+    type: "toolCall",
+    toolCallId: "p1",
+    toolName: "apply_patch",
+    input: {},
+    rawInput: '{"patch":"*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-old\\n+new\\n*** End Patch"}',
+  };
+  const foldedPatch = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, { block: patchBlock })));
+  assert.doesNotMatch(foldedPatch, /data-chat-diff-layout/);
+  const expandedPatch = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ToolCallBlock, { block: patchBlock, defaultExpanded: true })));
+  assert.match(expandedPatch, /data-chat-diff-layout/);
+  assert.match(expandedPatch, /old/);
+  assert.match(expandedPatch, /new/);
+});

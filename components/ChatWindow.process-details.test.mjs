@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import ts from "typescript";
 import { createJiti } from "jiti";
 
 const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
@@ -51,8 +52,7 @@ test("shares inferred boundaries across grouping, activity, live tails and scrol
   assert.match(source, /getMessageGroupBoundaries\(messages, \{ openTail: openGroupTail \}\)/);
   assert.match(source, /const openGroupTail = agentRunning \|\| streamState\.isStreaming/);
   assert.doesNotMatch(source, /isMessageGroupBoundary\(/);
-  assert.match(source, /messages\.filter\(\(message, index\) => !isHiddenCustomMessage\(message\) && \(groupBoundaries\.has\(index\)/);
-  assert.match(source, /if \(isHiddenCustomMessage\(msg\) \|\| questionState\.cardAnswerIndexes\.has\(idx\)\) return/);
+  assert.match(source, /if \(!options\.messageOverride && questionState\.cardAnswerIndexes\.has\(idx\)\) return null/);
   assert.match(source, /if \(groupBoundaries\.has\(index\)\)/);
   assert.match(source, /while \(endIdx < messages\.length && !groupBoundaries\.has\(endIdx\)\)/);
   assert.match(source, /startedAt: boundary\?\.startedAt/);
@@ -110,7 +110,7 @@ test("pins the latest plan only while a turn is live", () => {
 
 test("keeps completed turn projections stable while only the streaming tail changes", () => {
   assert.match(source, /const completedAssistantParts = useMemo\(\(\) => messages\.map/);
-  assert.match(source, /const \{ writtenFilesByAssistantIndex, routinesByAssistantIndex, turnActivityByAssistantIndex, lastTurnFiles \} = useMemo/);
+  assert.match(source, /const \{\s*writtenFilesByAssistantIndex,\s*routinesByAssistantIndex,\s*turnActivityByAssistantIndex,\s*processTurnMetaByBoundary,\s*lastTurnFiles,\s*\} = useMemo/);
   assert.match(source, /durationSeconds=\{finalAnswerMessage \|\| answeringLive \|\| steered \? undefined : processDurationSeconds\}/);
   assert.match(source, /const finalParts = completedAssistantParts\[finalAssistantIdx\]/);
   assert.match(source, /writtenFiles: writtenFilesByAssistantIndex\.get\(finalAssistantIdx\)/);
@@ -253,4 +253,64 @@ test("gives a steered turn the stopped turn's footer instead of a header duratio
 test("labels a turn that only reasoned as one timed thought", () => {
   assert.match(source, /const thoughtSeconds = activity\.thoughtSeconds \|\| turnSeconds;/);
   assert.match(source, /t\("chat\.activity\.thoughtFor", \{ duration: formatDuration\(thoughtSeconds, t\) \}\)/);
+});
+
+test("live process turn meta cache reuses stable process blocks, invalidates on timing or block changes, and clears when turn ends", async () => {
+  const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+  const { extractTurnWrittenFiles } = await jiti.import("../lib/turn-written-files.ts");
+  const { summarizeTurnActivity } = await jiti.import("../lib/turn-activity.ts");
+
+  const start = source.indexOf("  const liveProcessSummaryCacheRef = useRef<");
+  const end = source.indexOf("  const streamingPlan =");
+  assert.ok(start > 0 && end > start);
+  const snippet = ts.transpileModule(
+    `${source.slice(start, end)}\nreturn { getLiveProcessTurnMeta, cacheRef: liveProcessSummaryCacheRef };`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+
+  const ref = { current: null };
+  const toolResults = new Map();
+  let summarizeCalls = 0;
+  const runRender = ({ messages, streamingParts, persistedToolResultsMap = toolResults, messageCwd = "/proj" }) => new Function(
+    "useRef", "streamingParts", "messages", "persistedToolResultsMap", "messageCwd", "extractTurnWrittenFiles", "summarizeTurnActivity",
+    snippet,
+  )(
+    () => ref,
+    streamingParts,
+    messages,
+    persistedToolResultsMap,
+    messageCwd,
+    extractTurnWrittenFiles,
+    (...args) => { summarizeCalls += 1; return summarizeTurnActivity(...args); },
+  );
+
+  const thinkingBlock = { type: "thinking", thinking: "plan" };
+  const messages = [{ role: "user", content: "hi" }];
+  const proc1 = { role: "assistant", content: [thinkingBlock], timestamp: 1_000, completedAt: 5_000 };
+  const first = runRender({ messages, streamingParts: { processMessage: proc1 } }).getLiveProcessTurnMeta(0, proc1);
+  assert.equal(summarizeCalls, 1);
+  assert.equal(first.activity.thoughtSeconds, 4);
+
+  // New processMessage wrapper & array with the exact same block references (typical during text streaming) hits cache.
+  const procSame = { role: "assistant", content: [thinkingBlock], timestamp: 1_000, completedAt: 5_000 };
+  const second = runRender({ messages, streamingParts: { processMessage: procSame } }).getLiveProcessTurnMeta(0, procSame);
+  assert.equal(second, first);
+  assert.equal(summarizeCalls, 1);
+
+  // Updating completedAt or timestamp invalidates cache so fallback thinking duration refreshes.
+  const procLater = { role: "assistant", content: [thinkingBlock], timestamp: 1_000, completedAt: 9_000 };
+  const third = runRender({ messages, streamingParts: { processMessage: procLater } }).getLiveProcessTurnMeta(0, procLater);
+  assert.notEqual(third, first);
+  assert.equal(third.activity.thoughtSeconds, 8);
+  assert.equal(summarizeCalls, 2);
+
+  // Replacing a block invalidates cache.
+  const procNewBlock = { role: "assistant", content: [{ ...thinkingBlock, thinking: "more" }], timestamp: 1_000, completedAt: 9_000 };
+  const fourth = runRender({ messages, streamingParts: { processMessage: procNewBlock } }).getLiveProcessTurnMeta(0, procNewBlock);
+  assert.notEqual(fourth, third);
+  assert.equal(summarizeCalls, 3);
+
+  // Clearing streamingParts.processMessage drops the cached entry.
+  runRender({ messages, streamingParts: { processMessage: null } });
+  assert.equal(ref.current, null);
 });

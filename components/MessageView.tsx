@@ -878,16 +878,19 @@ function AssistantMessageView({
   const aborted = isAssistantAborted(message, { isStreaming });
   const truncated = isAssistantTruncated(message, { isStreaming });
   const unansweredTruncation = truncated && !hasAssistantAnswer(message);
-  const textContent = blocks
-    .filter((block): block is TextContent => block.type === "text")
-    .map((block) => stripAnsi(block.text))
-    .join("\n");
+  const hasTextContent = !isStreaming
+    && (aborted || steered || isTurnEnd)
+    && blocks.some((block) => block.type === "text" && stripAnsi(block.text).length > 0);
   const time = isTurnEnd && !isStreaming ? formatTime(message.timestamp, locale) : null;
   const modelLabel = isTurnEnd && !isStreaming ? (modelName || message.model || null) : null;
   const duration = isTurnEnd && !isStreaming && turnDurationSeconds ? formatDuration(turnDurationSeconds, t) : null;
   const timing = isTurnEnd && !isStreaming ? turnTiming ?? null : null;
-  const showFooter = aborted || steered || (isTurnEnd && !isStreaming && Boolean(modelLabel || duration || time || textContent));
+  const showFooter = aborted || steered || (isTurnEnd && !isStreaming && Boolean(modelLabel || duration || time || hasTextContent));
   const copyContent = () => {
+    const textContent = blocks
+      .filter((block): block is TextContent => block.type === "text")
+      .map((block) => stripAnsi(block.text))
+      .join("\n");
     copyText(textContent).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
@@ -1052,7 +1055,7 @@ function AssistantMessageView({
               {time}
             </span>
           )}
-          {textContent && (
+          {hasTextContent && (
               <button
                 type="button"
                 className="answer-copy-button message-action-button"
@@ -1073,7 +1076,7 @@ function AssistantMessageView({
                 )}
               </button>
           )}
-          {textContent && (
+          {hasTextContent && (
               <button
                 type="button"
                 className="answer-copy-button message-action-button"
@@ -1409,13 +1412,13 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
   return details.kind === "pi-web-subagent" && typeof details.sessionId === "string";
 }
 
-export function ToolCallBlock({ block, result, notRun, duration, startTime, live, clock, cwd, sessionId, onOpenFile, onOpenSession, defaultExpanded = false, label, labelTitle, headerExtra, footer }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; startTime?: number; live?: boolean; clock?: ToolClock; cwd?: string; sessionId?: string; onOpenFile?: (filePath: string) => void; onOpenSession?: (sessionId: string) => void; defaultExpanded?: boolean; label?: ReactNode; labelTitle?: string; headerExtra?: ReactNode; footer?: ReactNode }) {
+export const ToolCallBlock = memo(function ToolCallBlock({ block, result, notRun, duration, startTime, live, clock, cwd, sessionId, onOpenFile, onOpenSession, defaultExpanded = false, label, labelTitle, headerExtra, footer }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; startTime?: number; live?: boolean; clock?: ToolClock; cwd?: string; sessionId?: string; onOpenFile?: (filePath: string) => void; onOpenSession?: (sessionId: string) => void; defaultExpanded?: boolean; label?: ReactNode; labelTitle?: string; headerExtra?: ReactNode; footer?: ReactNode }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [commandCopied, setCommandCopied] = useState(false);
   const [failedPreviewSrc, setFailedPreviewSrc] = useState<string | null>(null);
-  const writtenText = getWrittenFileText(block);
-  const inputStr = writtenText ?? getToolCallInputText(block);
+  const writtenText = expanded ? getWrittenFileText(block) : null;
+  const inputStr = expanded ? (writtenText ?? getToolCallInputText(block)) : "";
   const fieldInput = useMemo(() => expanded
     ? block.rawInput === undefined ? block.input : parseStreamingJson<unknown>(block.rawInput)
     : undefined, [expanded, block.rawInput, block.input]);
@@ -1446,7 +1449,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   // A patch tool's `patch` argument is only parsed once the input is complete, so
   // while it streams the raw JSON wrapper would be the only thing to show. Read the
   // partial text back out of the streamed buffer instead.
-  const applyPatchText = isApplyPatchTool
+  const applyPatchText = expanded && isApplyPatchTool
     ? (typeof block.input?.patch === "string"
         ? block.input.patch
         : extractStreamedPatchArgument(block.rawInput))
@@ -1458,7 +1461,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   const toolLabel = label ?? delegationLabel ?? (imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
 
   // Result display
-  const resultText = result
+  const resultText = expanded && result
     ? result.content.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text).join("\n")
     : null;
   // A generated image has its own result card; its preview in content is for the model.
@@ -1677,7 +1680,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {expanded && <StepCollapseRail onCollapse={() => setExpanded(false)} />}
     </div>
   );
-}
+});
 
 /** A plan as compact step rows: a mark for each known status, one line per item. */
 export function AgyTodoChecklist({ plan }: { plan: AgyTodoPlan }) {

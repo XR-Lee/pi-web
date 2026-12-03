@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from "fs";
-import { readdir, readFile, stat } from "fs/promises";
+import { createReadStream, existsSync, readFileSync, statSync } from "fs";
+import { readdir, stat } from "fs/promises";
 import { join } from "path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
@@ -86,34 +86,43 @@ export interface UsageResponse {
   scan: { done: number; total: number } | null;
 }
 
-/**
- * Sums assistant usage of one session file. A fork or context-inheriting subagent
- * copies its parent's history into the new file; those copies predate the file's
- * own header, so counting only messages at or after the header drops them.
- */
-export function summarizeSessionUsage(text: string): SessionUsage {
-  const lines = text.split("\n");
-  let header: { timestamp?: string; cwd?: string };
-  try {
-    header = JSON.parse(lines[0]);
-  } catch {
-    return { cwd: "", rows: [] };
-  }
-  const cwd = typeof header.cwd === "string" ? header.cwd : "";
-  const start = Date.parse(header.timestamp ?? "");
-  if (!Number.isFinite(start)) return { cwd, rows: [] };
+const USAGE_STAT_CONCURRENCY = 32;
+const USAGE_SCAN_CONCURRENCY = 8;
 
+type TimingStep =
+  | { kind: "user"; id?: string; hasParent: boolean }
+  | { kind: "passthrough"; id: string; parentId: string | null }
+  | { kind: "assistant"; id?: string; hasParent: boolean; parentId: string | null; at?: number; row: UsageRow; modelKey: string; deferred: boolean; output: number | undefined };
+
+function createSessionUsageAccumulator() {
+  let sawHeader = false;
+  let validHeader = false;
+  let cwd = "";
+  let start = Number.NaN;
   const rows = new Map<string, UsageRow>();
   // Timing entries follow their messages: join them by `message.timestamp` after the pass,
   // carrying antigravity deferred toolUse decode time along each branch's parent chain.
-  type TimingStep =
-    | { kind: "user"; id?: string; hasParent: boolean }
-    | { kind: "passthrough"; id: string; parentId: string | null }
-    | { kind: "assistant"; id?: string; hasParent: boolean; parentId: string | null; at?: number; row: UsageRow; modelKey: string; deferred: boolean; output: number | undefined };
   const steps: TimingStep[] = [];
   const calls: TimingCall[] = [];
   let sawDeferred = false;
-  for (const line of lines) {
+
+  const foldLine = (line: string): boolean => {
+    if (!sawHeader) {
+      sawHeader = true;
+      let header: { timestamp?: string; cwd?: string };
+      try {
+        header = JSON.parse(line);
+      } catch {
+        return false;
+      }
+      cwd = typeof header.cwd === "string" ? header.cwd : "";
+      start = Date.parse(header.timestamp ?? "");
+      validHeader = Number.isFinite(start);
+      return validHeader;
+    }
+    if (!validHeader) return false;
+    if (!line) return true;
+
     if (line.includes(`"${MODEL_TIMING_TYPE}"`)) {
       try {
         const entry = JSON.parse(line) as { type?: string; customType?: string; id?: string; parentId?: string | null; data?: unknown };
@@ -124,24 +133,25 @@ export function summarizeSessionUsage(text: string): SessionUsage {
       } catch {
         // skip a torn line
       }
-      continue;
+      return true;
     }
     const hasUsage = line.includes('"usage"');
-    const maybeUser = line.includes('"role":"user"') || line.includes('"role": "user"');
-    if (!hasUsage && !maybeUser && !sawDeferred) continue;
+    // Before any deferred antigravity toolUse step, only assistant usage lines (and model-timing entries above)
+    // affect totals; user/passthrough steps only carry or clear deferred pending genMs.
+    if (!hasUsage && !sawDeferred) return true;
     let entry: { type?: string; id?: string; parentId?: string | null; timestamp?: string; message?: Record<string, unknown> };
     try {
       entry = JSON.parse(line);
     } catch {
-      continue;
+      return true;
     }
     const id = typeof entry.id === "string" ? entry.id : undefined;
     const hasParent = "parentId" in entry;
     const parentId = hasParent && typeof entry.parentId === "string" ? entry.parentId : null;
     const message = entry.message;
     if (message?.role === "user") {
-      steps.push({ kind: "user", id, hasParent });
-      continue;
+      if (sawDeferred) steps.push({ kind: "user", id, hasParent });
+      return true;
     }
     const usage = hasUsage ? message?.usage as Partial<UsagePrice> & {
       totalTokens?: number;
@@ -151,10 +161,10 @@ export function summarizeSessionUsage(text: string): SessionUsage {
     } | undefined : undefined;
     if (message?.role !== "assistant" || !usage) {
       if (sawDeferred && id) steps.push({ kind: "passthrough", id, parentId });
-      continue;
+      return true;
     }
     const ts = typeof message.timestamp === "number" ? message.timestamp : Date.parse(entry.timestamp ?? "");
-    if (!Number.isFinite(ts) || ts < start) continue;
+    if (!Number.isFinite(ts) || ts < start) return true;
 
     const local = new Date(ts);
     const day = dayKey(local);
@@ -199,49 +209,106 @@ export function summarizeSessionUsage(text: string): SessionUsage {
       deferred,
       output: !deferred && !usage.carried && Number.isFinite(tokens.output) && tokens.output > 0 ? tokens.output : undefined,
     });
-  }
-  // A fork's copied calls match no counted message (those predate the header) and drop out.
-  const callsByAt = new Map<number, TimingCall>();
-  for (const call of calls) callsByAt.set(call.at, call);
-  const pendingById = new Map<string, { modelKey: string; gen: number }>();
-  let linearPending: { modelKey: string; gen: number } | undefined;
-  for (const step of steps) {
-    if (step.kind === "user") {
-      if (!step.hasParent) linearPending = undefined;
-      continue;
-    }
-    if (step.kind === "passthrough") {
-      const inherited = step.parentId ? pendingById.get(step.parentId) : undefined;
-      if (inherited) pendingById.set(step.id, inherited);
-      continue;
-    }
-    const inherited = step.hasParent ? (step.parentId ? pendingById.get(step.parentId) : undefined) : linearPending;
-    const pendingGen = inherited?.modelKey === step.modelKey ? inherited.gen : 0;
-    const call = step.at !== undefined ? callsByAt.get(step.at) : undefined;
-    if (step.deferred) {
+    return true;
+  };
+
+  const finish = (): SessionUsage => {
+    if (!validHeader) return { cwd, rows: [] };
+    // A fork's copied calls match no counted message (those predate the header) and drop out.
+    const callsByAt = new Map<number, TimingCall>();
+    for (const call of calls) callsByAt.set(call.at, call);
+    const pendingById = new Map<string, { modelKey: string; gen: number }>();
+    let linearPending: { modelKey: string; gen: number } | undefined;
+    for (const step of steps) {
+      if (step.kind === "user") {
+        if (!step.hasParent) linearPending = undefined;
+        continue;
+      }
+      if (step.kind === "passthrough") {
+        const inherited = step.parentId ? pendingById.get(step.parentId) : undefined;
+        if (inherited) pendingById.set(step.id, inherited);
+        continue;
+      }
+      const inherited = step.hasParent ? (step.parentId ? pendingById.get(step.parentId) : undefined) : linearPending;
+      const pendingGen = inherited?.modelKey === step.modelKey ? inherited.gen : 0;
+      const call = step.at !== undefined ? callsByAt.get(step.at) : undefined;
+      if (step.deferred) {
+        if (call) {
+          const timing = step.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
+          timing.calls += 1;
+          timing.ttftMs += call.ttft;
+        }
+        const next = { modelKey: step.modelKey, gen: pendingGen + (call?.gen ?? 0) };
+        if (step.id) pendingById.set(step.id, next);
+        if (!step.hasParent) linearPending = next;
+        continue;
+      }
       if (call) {
         const timing = step.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
         timing.calls += 1;
         timing.ttftMs += call.ttft;
+        const totalGen = call.gen + pendingGen;
+        if (step.output !== undefined && totalGen >= MIN_DECODE_MS) {
+          timing.genMs += totalGen;
+          timing.genTokens += step.output;
+        }
       }
-      const next = { modelKey: step.modelKey, gen: pendingGen + (call?.gen ?? 0) };
-      if (step.id) pendingById.set(step.id, next);
-      if (!step.hasParent) linearPending = next;
-      continue;
+      if (!step.hasParent) linearPending = undefined;
     }
-    if (call) {
-      const timing = step.row.timing ??= { calls: 0, ttftMs: 0, genMs: 0, genTokens: 0 };
-      timing.calls += 1;
-      timing.ttftMs += call.ttft;
-      const totalGen = call.gen + pendingGen;
-      if (step.output !== undefined && totalGen >= MIN_DECODE_MS) {
-        timing.genMs += totalGen;
-        timing.genTokens += step.output;
-      }
-    }
-    if (!step.hasParent) linearPending = undefined;
+    return { cwd, rows: [...rows.values()].filter((row) => row.messages > 0 || row.timing !== undefined) };
+  };
+
+  return { foldLine, finish };
+}
+
+/**
+ * Sums assistant usage of one session file. A fork or context-inheriting subagent
+ * copies its parent's history into the new file; those copies predate the file's
+ * own header, so counting only messages at or after the header drops them.
+ */
+export function summarizeSessionUsage(text: string): SessionUsage {
+  const acc = createSessionUsageAccumulator();
+  let start = 0;
+  while (start <= text.length) {
+    const nl = text.indexOf("\n", start);
+    const line = nl === -1 ? text.slice(start) : text.slice(start, nl);
+    if (!acc.foldLine(line)) break;
+    if (nl === -1) break;
+    start = nl + 1;
   }
-  return { cwd, rows: [...rows.values()].filter((row) => row.messages > 0 || row.timing !== undefined) };
+  return acc.finish();
+}
+
+async function summarizeSessionUsageFile(filePath: string): Promise<SessionUsage> {
+  const acc = createSessionUsageAccumulator();
+  const stream = createReadStream(filePath, { encoding: "utf8" });
+  let pending = "";
+  let stopped = false;
+  try {
+    // Split on LF only: Node's readline also splits on U+2028/U+2029, which JSON strings permit unescaped.
+    for await (const chunk of stream as AsyncIterable<string>) {
+      let start = 0;
+      let nl = chunk.indexOf("\n");
+      while (nl !== -1) {
+        const line = start === 0 && pending ? pending + chunk.slice(0, nl) : chunk.slice(start, nl);
+        pending = "";
+        if (!acc.foldLine(line)) {
+          stopped = true;
+          break;
+        }
+        start = nl + 1;
+        nl = chunk.indexOf("\n", start);
+      }
+      if (stopped) break;
+      if (start < chunk.length) {
+        pending = start === 0 ? pending + chunk : chunk.slice(start);
+      }
+    }
+    if (!stopped && pending) acc.foldLine(pending);
+  } finally {
+    stream.destroy();
+  }
+  return acc.finish();
 }
 
 /**
@@ -384,27 +451,41 @@ async function listSessionFiles(): Promise<string[]> {
   }
 }
 
+async function runBoundedPool<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await worker(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 async function scanUsage(state: ScanState, markPlanned: () => void): Promise<void> {
   const cache = getCache();
-  const files = await Promise.all((await listSessionFiles()).map(async (path) => {
+  const paths = await listSessionFiles();
+  const stale: { path: string; key: string; size: number; mtimeMs: number }[] = [];
+  await runBoundedPool(paths, USAGE_STAT_CONCURRENCY, async (path) => {
     try {
       const { size, mtimeMs } = await stat(path);
-      return { path, key: sessionPathKey(path), size, mtimeMs };
+      const key = sessionPathKey(path);
+      if (!isFresh(cache.get(key), size, mtimeMs)) stale.push({ path, key, size, mtimeMs });
     } catch {
-      return null; // vanished: its last cached rows (if any) stay
+      // vanished: its last cached rows (if any) stay
     }
-  }));
-  const stale = files.filter((f) => f !== null && !isFresh(cache.get(f.key), f.size, f.mtimeMs)) as NonNullable<(typeof files)[number]>[];
+  });
   state.total = stale.length;
   markPlanned();
-  for (const file of stale) {
+  await runBoundedPool(stale, USAGE_SCAN_CONCURRENCY, async (file) => {
     try {
-      cache.set(file.key, { size: file.size, mtimeMs: file.mtimeMs, timed: true, billed: true, ...summarizeSessionUsage(await readFile(file.path, "utf8")) });
+      cache.set(file.key, { size: file.size, mtimeMs: file.mtimeMs, timed: true, billed: true, ...await summarizeSessionUsageFile(file.path) });
     } catch {
       // vanished mid-scan
     }
     state.done += 1;
-  }
+  });
   if (stale.length > 0) persistCache(cache);
 }
 

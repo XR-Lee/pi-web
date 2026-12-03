@@ -54,6 +54,35 @@ function pathDepth(p: string): number {
   return depth;
 }
 
+const PATH_COLLATOR = new Intl.Collator();
+
+interface EntryMetaCache {
+  lowerPaths: readonly string[];
+  depths: Uint16Array;
+}
+
+/**
+ * Per-array lowercased paths and depths. Callers must treat `entries` and each
+ * `entry.path` as immutable once passed to `filterFileEntries` (create a fresh
+ * array when a file listing changes).
+ */
+const entryMetaCache = new WeakMap<readonly FileIndexEntry[], EntryMetaCache>();
+
+function getEntryMeta(entries: readonly FileIndexEntry[]): EntryMetaCache {
+  const existing = entryMetaCache.get(entries);
+  if (existing) return existing;
+  const lowerPaths = new Array<string>(entries.length);
+  const depths = new Uint16Array(entries.length);
+  for (let i = 0; i < entries.length; i += 1) {
+    const p = entries[i].path;
+    lowerPaths[i] = p.toLowerCase();
+    depths[i] = pathDepth(p);
+  }
+  const meta: EntryMetaCache = { lowerPaths, depths };
+  entryMetaCache.set(entries, meta);
+  return meta;
+}
+
 /**
  * Build the entry list from the server's flat file list, deriving directory
  * entries from file paths (plus optional empty directories). Base order puts
@@ -90,18 +119,22 @@ export function buildEntriesFromFiles(
       else if (prev && !isIgnored) dirs.set(d, false);
     }
   }
-  const entries: FileIndexEntry[] = [];
+  const decorated: Array<{ entry: FileIndexEntry; ignored: number; depth: number }> = [];
   for (const [d, isIgnored] of dirs) {
-    entries.push(isIgnored ? { path: d, isDir: true, ignored: true } : { path: d, isDir: true });
+    const entry: FileIndexEntry = isIgnored ? { path: d, isDir: true, ignored: true } : { path: d, isDir: true };
+    decorated.push({ entry, ignored: isIgnored ? 1 : 0, depth: pathDepth(d) });
   }
   for (const f of files) {
     if (!f) continue;
     const isIgnored = ignoredPaths?.has(f) === true;
-    entries.push(isIgnored ? { path: f, isDir: false, ignored: true } : { path: f, isDir: false });
+    const entry: FileIndexEntry = isIgnored ? { path: f, isDir: false, ignored: true } : { path: f, isDir: false };
+    decorated.push({ entry, ignored: isIgnored ? 1 : 0, depth: pathDepth(f) });
   }
-  entries.sort((a, b) => (a.ignored ? 1 : 0) - (b.ignored ? 1 : 0)
-    || pathDepth(a.path) - pathDepth(b.path)
-    || a.path.localeCompare(b.path));
+  decorated.sort((a, b) => a.ignored - b.ignored
+    || a.depth - b.depth
+    || PATH_COLLATOR.compare(a.entry.path, b.entry.path));
+  const entries = new Array<FileIndexEntry>(decorated.length);
+  for (let i = 0; i < decorated.length; i += 1) entries[i] = decorated[i].entry;
   return entries;
 }
 
@@ -168,11 +201,23 @@ function boundarySubsequence(needle: string, lowerHay: string, rawHay: string): 
   return dpMatched[n] === 1;
 }
 
-function matchPathSegments(rawPath: string, lowerPath: string, lowerToken: string): boolean {
-  // Trailing "/" means drill-down into that exact directory prefix, never fuzzy.
-  if (lowerToken.endsWith("/")) return false;
-  const qParts = lowerToken.split("/").filter(Boolean);
-  if (qParts.length === 0) return false;
+interface PreparedToken {
+  text: string;
+  hasSlash: boolean;
+  /** Pre-split segments for non-trailing-slash path tokens; null if segment matching cannot apply. */
+  segments: readonly string[] | null;
+}
+
+function prepareToken(token: string): PreparedToken {
+  const hasSlash = token.includes("/");
+  if (!hasSlash || token.endsWith("/")) {
+    return { text: token, hasSlash, segments: null };
+  }
+  const parts = token.split("/").filter(Boolean);
+  return { text: token, hasSlash, segments: parts.length > 0 ? parts : null };
+}
+
+function matchPathSegments(rawPath: string, lowerPath: string, qParts: readonly string[]): boolean {
   const rawParts = rawPath.split("/");
   const lowerParts = lowerPath.split("/");
   if (qParts.length > lowerParts.length) return false;
@@ -194,44 +239,49 @@ function matchPathSegments(rawPath: string, lowerPath: string, lowerToken: strin
   return true;
 }
 
-function scoreSingleToken(entry: FileIndexEntry, lowerPath: string, token: string): number {
-  if (token.includes("/")) {
-    if (lowerPath === token) return 100;
-    if (lowerPath.startsWith(token)) return 85;
-    if (lowerPath.includes(token)) return 55;
-    if (matchPathSegments(entry.path, lowerPath, token)) return 25;
+function scoreSingleToken(entry: FileIndexEntry, lowerPath: string, token: PreparedToken): number {
+  const { text, hasSlash, segments } = token;
+  if (hasSlash) {
+    if (lowerPath === text) return 100;
+    if (lowerPath.startsWith(text)) return 85;
+    if (lowerPath.includes(text)) return 55;
+    if (segments && matchPathSegments(entry.path, lowerPath, segments)) return 25;
     return 0;
   }
 
   const slash = lowerPath.lastIndexOf("/");
   const lowerName = slash === -1 ? lowerPath : lowerPath.slice(slash + 1);
   const rawName = slash === -1 ? entry.path : entry.path.slice(slash + 1);
-  if (lowerName === token) return 100;
+  if (lowerName === text) return 100;
 
   const dot = lowerName.lastIndexOf(".");
-  if (!entry.isDir && dot > 0 && lowerName.slice(0, dot) === token) return 95;
-  if (lowerName.startsWith(token)) return 85;
+  if (!entry.isDir && dot > 0 && lowerName.slice(0, dot) === text) return 95;
+  if (lowerName.startsWith(text)) return 85;
   if (
     !entry.isDir
     && dot > 0
-    && (lowerName.slice(dot + 1) === token || (token.charCodeAt(0) === 46 && lowerName.endsWith(token)))
+    && (lowerName.slice(dot + 1) === text || (text.charCodeAt(0) === 46 && lowerName.endsWith(text)))
   ) {
     return 75;
   }
-  if (hasWordBoundarySubstring(rawName, lowerName, token)) return 65;
-  if (lowerName.includes(token)) return 55;
+  if (hasWordBoundarySubstring(rawName, lowerName, text)) return 65;
+  if (lowerName.includes(text)) return 55;
   if (slash !== -1) {
     const dirPath = lowerPath.slice(0, slash);
-    if (dirPath === token || dirPath.startsWith(token) || dirPath.includes(`/${token}`)) return 40;
-    if (dirPath.includes(token)) return 35;
+    if (dirPath === text || dirPath.startsWith(text) || dirPath.includes(`/${text}`)) return 40;
+    if (dirPath.includes(text)) return 35;
   }
-  if (token.length >= 2 && boundarySubsequence(token, lowerName, rawName)) return 25;
+  if (text.length >= 2 && boundarySubsequence(text, lowerName, rawName)) return 25;
   return 0;
 }
 
-function scoreEntry(entry: FileIndexEntry, lowerQuery: string, tokens: readonly string[]): number {
-  const lowerPath = entry.path.toLowerCase();
-  let score = scoreSingleToken(entry, lowerPath, lowerQuery);
+function scoreEntry(
+  entry: FileIndexEntry,
+  lowerPath: string,
+  queryToken: PreparedToken,
+  tokens: readonly PreparedToken[],
+): number {
+  let score = scoreSingleToken(entry, lowerPath, queryToken);
   if (score === 0 && tokens.length > 1) {
     let sum = 0;
     let max = 0;
@@ -251,7 +301,7 @@ export const AT_RESULT_LIMIT = 20;
 export const EXPLORER_RESULT_LIMIT = 200;
 
 export function filterFileEntries(
-  entries: FileIndexEntry[],
+  entries: readonly FileIndexEntry[],
   query: string,
   limit: number = AT_RESULT_LIMIT,
 ): FileIndexEntry[] {
@@ -259,25 +309,29 @@ export function filterFileEntries(
   if (!lowerQuery) return entries.slice(0, limit);
   const trimmed = lowerQuery.trim();
   if (!trimmed && !lowerQuery.includes(" ")) return entries.slice(0, limit);
-  const tokens = trimmed.includes(" ") || trimmed.includes("\t") ? trimmed.split(/\s+/).filter(Boolean) : [];
+  const queryToken = prepareToken(lowerQuery);
+  const tokens = trimmed.includes(" ") || trimmed.includes("\t")
+    ? trimmed.split(/\s+/).filter(Boolean).map(prepareToken)
+    : [];
 
   type Hit = { entry: FileIndexEntry; score: number; ignored: number; depth: number; index: number };
   const compare = (a: Hit, b: Hit) => b.score - a.score
     || a.ignored - b.ignored
     || a.depth - b.depth
     || a.entry.path.length - b.entry.path.length
-    || a.entry.path.localeCompare(b.entry.path)
+    || PATH_COLLATOR.compare(a.entry.path, b.entry.path)
     || a.index - b.index;
   limit = Math.trunc(limit);
   if (!limit) return [];
+  const { lowerPaths, depths } = getEntryMeta(entries);
   // Negative slice limits are relative to the final number of hits.
   const bounded = limit > 0 && limit < entries.length;
   const hits: Hit[] = [];
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
-    const score = scoreEntry(entry, lowerQuery, tokens);
+    const score = scoreEntry(entry, lowerPaths[index], queryToken, tokens);
     if (!score) continue;
-    const hit = { entry, score, ignored: entry.ignored ? 1 : 0, depth: pathDepth(entry.path), index };
+    const hit = { entry, score, ignored: entry.ignored ? 1 : 0, depth: depths[index], index };
     if (!bounded || hits.length < limit) {
       hits.push(hit);
       // Worst-first order is a valid max-heap: its root is the cutoff.

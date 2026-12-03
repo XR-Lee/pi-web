@@ -42,7 +42,14 @@ export async function createModelsConfigServices(cwd: string) {
     cwd,
     agentDir,
     settingsManager,
-    resourceLoaderOptions: { extensionFactories: [llamaCppExtension], additionalExtensionPaths: agyExtensionPaths(settingsManager, agentDir) },
+    resourceLoaderOptions: {
+      extensionFactories: [llamaCppExtension],
+      additionalExtensionPaths: agyExtensionPaths(settingsManager, agentDir),
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
     ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
   });
 }
@@ -55,10 +62,11 @@ interface ReadServicesEntry {
 
 declare global {
   var __piModelsConfigReadServices: Map<string, ReadServicesEntry> | undefined;
+  var __piShippedModelsCache: { key: string; promise: Promise<Awaited<ReturnType<ModelRuntime["getModels"]>>> } | undefined;
 }
 
 // Building the services imports every extension (seconds with many, blocking the event loop), so keep it rare.
-// Config file changes rebuild at once through the key below.
+// Shared by Settings read routes and `/api/models`; config/auth/trust changes rebuild at once through the key below.
 // shortcut: extension source edited outside Pi Web shows within an hour; add file watching if it must be immediate.
 const READ_SERVICES_TTL_MS = 60 * 60_000;
 const READ_SERVICES_TIMEOUT_MS = 30_000;
@@ -137,12 +145,30 @@ export async function builtInModelRefs(): Promise<string[]> {
 /** pi's shipped models, without models.json or credentials. */
 export async function shippedModels() {
   const agentDir = getAgentDir();
-  const runtime = await ModelRuntime.create({
+  const modelsStorePath = join(agentDir, "models-store.json");
+  let storeVersion = "missing";
+  try {
+    const info = await stat(modelsStorePath, { bigint: true });
+    storeVersion = `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const key = `${agentDir}\0${storeVersion}`;
+  if (globalThis.__piShippedModelsCache?.key === key) {
+    return globalThis.__piShippedModelsCache.promise;
+  }
+  const promise = ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     // A path with no file loads an empty config but keeps the file-backed catalog cache.
     modelsPath: join(agentDir, ".pi-web-no-models.json"),
     modelsStorePath: join(agentDir, "models-store.json"),
     allowModelNetwork: false,
+  }).then((runtime) => runtime.getModels()).catch((error) => {
+    if (globalThis.__piShippedModelsCache?.promise === promise) {
+      globalThis.__piShippedModelsCache = undefined;
+    }
+    throw error;
   });
-  return runtime.getModels();
+  globalThis.__piShippedModelsCache = { key, promise };
+  return promise;
 }

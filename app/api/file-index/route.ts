@@ -50,10 +50,16 @@ interface FileListing {
 interface CacheEntry {
   listing: FileListing;
   /** Derived lazily on the first ?q= search against this listing */
-  entries?: FileIndexEntry[];
-  fileEntries?: FileIndexEntry[];
+  entries?: readonly FileIndexEntry[];
+  fileEntries?: readonly FileIndexEntry[];
   version?: string;
   expiresAt: number;
+}
+
+interface CwdBuildState {
+  active: number;
+  nextSeq: number;
+  publishedSeq: number;
 }
 
 // Per-cwd cache on globalThis so it survives Next.js hot-reload; the @ menu
@@ -61,11 +67,23 @@ interface CacheEntry {
 // not be recomputed within a short window.
 declare global {
   var __piFileIndexCache: Map<string, CacheEntry> | undefined;
+  var __piFileIndexPending: Map<string, Promise<CacheEntry>> | undefined;
+  var __piFileIndexBuilds: Map<string, CwdBuildState> | undefined;
 }
 
 function getIndexCache(): Map<string, CacheEntry> {
   if (!globalThis.__piFileIndexCache) globalThis.__piFileIndexCache = new Map();
   return globalThis.__piFileIndexCache;
+}
+
+function getPendingIndexBuilds(): Map<string, Promise<CacheEntry>> {
+  if (!globalThis.__piFileIndexPending) globalThis.__piFileIndexPending = new Map();
+  return globalThis.__piFileIndexPending;
+}
+
+function getCwdBuilds(): Map<string, CwdBuildState> {
+  if (!globalThis.__piFileIndexBuilds) globalThis.__piFileIndexBuilds = new Map();
+  return globalThis.__piFileIndexBuilds;
 }
 
 function addAncestorDirs(filePath: string, into: Set<string>): void {
@@ -99,12 +117,14 @@ async function listWithWalk(cwd: string, rootStat: fs.Stats, allowedRoots: Set<s
   const visitedDirs = new Set<string>([`${rootStat.dev}:${rootStat.ino}`]);
   const deadline = Date.now() + WALK_TIME_BUDGET_MS;
   // BFS so shallow files win when a cap truncates the listing.
-  let frontier: Array<{ abs: string; rel: string; depth: number }> = [{ abs: cwd, rel: "", depth: 0 }];
+  const frontier: Array<{ abs: string; rel: string; depth: number }> = [{ abs: cwd, rel: "", depth: 0 }];
+  let head = 0;
 
-  while (frontier.length > 0) {
+  while (head < frontier.length) {
     if (Date.now() >= deadline) return { files, dirs, hardTruncated: true };
-    const batch = frontier.slice(0, WALK_BATCH_SIZE);
-    frontier = frontier.slice(WALK_BATCH_SIZE);
+    const batchEnd = Math.min(frontier.length, head + WALK_BATCH_SIZE);
+    const batch = frontier.slice(head, batchEnd);
+    head = batchEnd;
     const listings = await Promise.all(
       batch.map((item) => fs.promises.readdir(item.abs, { withFileTypes: true }).catch(() => null)),
     );
@@ -116,15 +136,24 @@ async function listWithWalk(cwd: string, rootStat: fs.Stats, allowedRoots: Set<s
         if (isIgnoredEntryName(d.name)) continue;
         const childAbs = path.join(abs, d.name);
         const isSymlink = d.isSymbolicLink();
-        if (isSymlink && !isExistingFilePathAllowed(childAbs, allowedRoots)) continue;
-        const isDir = resolveDirentIsDirectory(d, childAbs);
-        if (isDir === null) continue;
+        let isDir: boolean | null;
+        let linkStat: fs.Stats | null = null;
+        if (isSymlink) {
+          if (!isExistingFilePathAllowed(childAbs, allowedRoots)) continue;
+          try {
+            linkStat = await fs.promises.stat(childAbs);
+            isDir = linkStat.isDirectory();
+          } catch {
+            continue;
+          }
+        } else {
+          isDir = resolveDirentIsDirectory(d, childAbs);
+          if (isDir === null) continue;
+        }
         const childRel = rel ? `${rel}/${d.name}` : d.name;
         if (isDir) {
           let shouldDescend = depth + 1 <= MAX_WALK_DEPTH;
-          if (isSymlink) {
-            let linkStat: fs.Stats;
-            try { linkStat = fs.statSync(childAbs); } catch { continue; }
+          if (linkStat) {
             const key = `${linkStat.dev}:${linkStat.ino}`;
             if (visitedDirs.has(key)) shouldDescend = false;
             else visitedDirs.add(key);
@@ -256,13 +285,40 @@ export async function GET(req: NextRequest) {
     const now = Date.now();
     let cached = cache.get(cwd);
     if (!cached || cached.expiresAt <= now || (version && cached.version !== version)) {
-      const listing = await buildFileListing(cwd, stat, allowedRoots);
-      for (const [key, entry] of cache) {
-        if (entry.expiresAt <= now) cache.delete(key);
+      const pending = getPendingIndexBuilds();
+      const buildKey = `${cwd}\0${version}`;
+      let build = pending.get(buildKey);
+      if (!build) {
+        const builds = getCwdBuilds();
+        let buildState = builds.get(cwd);
+        if (!buildState) {
+          buildState = { active: 0, nextSeq: 0, publishedSeq: 0 };
+          builds.set(cwd, buildState);
+        }
+        buildState.active += 1;
+        const seq = ++buildState.nextSeq;
+        build = buildFileListing(cwd, stat, allowedRoots).then((listing) => {
+          const builtAt = Date.now();
+          const entry: CacheEntry = { listing, version: version || undefined, expiresAt: builtAt + CACHE_TTL_MS };
+          if (seq >= buildState.publishedSeq) {
+            buildState.publishedSeq = seq;
+            for (const [key, existing] of cache) {
+              if (existing.expiresAt <= builtAt) cache.delete(key);
+            }
+            if (cache.size >= CACHE_MAX_ENTRIES) cache.clear();
+            cache.set(cwd, entry);
+          }
+          return entry;
+        }).finally(() => {
+          if (pending.get(buildKey) === build) pending.delete(buildKey);
+          buildState.active -= 1;
+          if (buildState.active === 0 && builds.get(cwd) === buildState) {
+            builds.delete(cwd);
+          }
+        });
+        pending.set(buildKey, build);
       }
-      if (cache.size >= CACHE_MAX_ENTRIES) cache.clear();
-      cached = { listing, version: version || undefined, expiresAt: now + CACHE_TTL_MS };
-      cache.set(cwd, cached);
+      cached = await build;
     }
 
     if (query) {

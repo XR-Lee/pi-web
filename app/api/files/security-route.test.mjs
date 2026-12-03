@@ -386,3 +386,87 @@ test("file-index keeps clean git repos non-truncated, deduplicates directory sym
   const nonGitSearch = await (await request(index, "/api/file-index", { cwd: nonGit, q: "empty-dir" })).json();
   assert.deepEqual(nonGitSearch.matches, [{ path: "empty-dir", isDir: true }]);
 });
+
+test("file-index deduplicates concurrent builds, prevents stale out-of-order cache writes, and cleans up failures", async (t) => {
+  const dir = fs.mkdtempSync(path.join(base, "concurrent-index-"));
+  allowFileRoot(dir);
+  fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
+
+  const realReaddir = fs.promises.readdir.bind(fs.promises);
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  let mode = "dedup";
+  let readdirCalls = 0;
+  let dedupGate = deferred();
+  let slowGate = deferred();
+  let slowStarted = deferred();
+  let failOnce = true;
+
+  t.mock.method(fs.promises, "readdir", (target, options) => {
+    if (target !== dir) return realReaddir(target, options);
+    readdirCalls += 1;
+    if (mode === "dedup") {
+      return dedupGate.promise.then(() => realReaddir(target, options));
+    }
+    if (mode === "out-of-order") {
+      mode = "pass";
+      return realReaddir(target, options).then((entries) => {
+        slowStarted.resolve();
+        return slowGate.promise.then(() => entries);
+      });
+    }
+    if (mode === "fail-once" && failOnce) {
+      failOnce = false;
+      throw new Error("simulated readdir failure");
+    }
+    return realReaddir(target, options);
+  });
+
+  // 1. Concurrent requests for the same cwd + version share one in-flight build.
+  const p1 = request(index, "/api/file-index", { cwd: dir, version: "v1" });
+  const p2 = request(index, "/api/file-index", { cwd: dir, version: "v1" });
+  while (readdirCalls === 0) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(globalThis.__piFileIndexPending?.size, 1);
+  dedupGate.resolve();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual((await r1.json()).files, ["a.txt"]);
+  assert.deepEqual((await r2.json()).files, ["a.txt"]);
+  assert.equal(readdirCalls, 1, "concurrent requests must share a single build");
+  assert.equal(globalThis.__piFileIndexPending?.size, 0);
+
+  // 2. An older build finishing after a newer build must not overwrite the shared cwd cache, even if the newer entry was evicted in between.
+  mode = "out-of-order";
+  const slowReq = request(index, "/api/file-index", { cwd: dir, version: "v2-slow" });
+  await slowStarted.promise;
+  fs.writeFileSync(path.join(dir, "b.txt"), "b\n");
+  const fastRes = await request(index, "/api/file-index", { cwd: dir, version: "v3-fast" });
+  assert.deepEqual((await fastRes.json()).files.sort(), ["a.txt", "b.txt"]);
+  // Evict v3 from the shared cache before v2 resolves.
+  for (let i = 0; i < 20; i += 1) {
+    const other = fs.mkdtempSync(path.join(base, `evict-${i}-`));
+    allowFileRoot(other);
+    await request(index, "/api/file-index", { cwd: other });
+  }
+  assert.equal(globalThis.__piFileIndexCache?.has(dir), false);
+  slowGate.resolve();
+  const slowRes = await slowReq;
+  assert.deepEqual((await slowRes.json()).files, ["a.txt"]);
+  assert.equal(globalThis.__piFileIndexCache?.has(dir), false, "evicted newer build must not let stale build publish");
+  assert.equal(globalThis.__piFileIndexBuilds?.size, 0, "completed cwd sequence state is retired");
+  const unversioned = await request(index, "/api/file-index", { cwd: dir });
+  assert.deepEqual((await unversioned.json()).files.sort(), ["a.txt", "b.txt"], "next unversioned read sees fresh listing, not stale v2");
+
+  // 3. A failed build clears pending and build state so subsequent retries recover cleanly.
+  mode = "fail-once";
+  const failed = await request(index, "/api/file-index", { cwd: dir, version: "v4-retry" });
+  assert.equal(failed.status, 500);
+  assert.equal(globalThis.__piFileIndexPending?.size, 0);
+  assert.equal(globalThis.__piFileIndexBuilds?.size, 0);
+  const recovered = await request(index, "/api/file-index", { cwd: dir, version: "v4-retry" });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual((await recovered.json()).files.sort(), ["a.txt", "b.txt"]);
+});
