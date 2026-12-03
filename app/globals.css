@@ -729,7 +729,6 @@ html.dark {
 .changes-row-dir {
   flex: 1;
   color: var(--text-dim);
-  font-size: 11px;
 }
 .changes-counts {
   display: inline-flex;
