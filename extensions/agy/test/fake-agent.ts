@@ -109,6 +109,14 @@ function serve() {
         u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } });
         finish("refusal");
         break;
+      case "warn404": // like agy: a model error it gave up on arrives as its own reply
+        u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" } });
+        return finish("end_turn");
+      case "warn503": // the same after a tool, with words pi's auto-retry reacts to
+        u({ sessionUpdate: "tool_call", toolCallId: "w5", kind: "read", title: "Read x", status: "completed" });
+        await sleep(200);
+        u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ UNAVAILABLE (code 503): The service is temporarily unavailable.\n" } });
+        return finish("end_turn");
       case "text":
         u({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking about it" } });
         u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } });

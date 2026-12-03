@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { isContextOverflow } from "@earendil-works/pi-ai";
+import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { assistants, createSession, lastText, runtime, setupEnv, sleep, until } from "./helpers.ts";
 
 const env = setupEnv("e2e", {}, { wakeSettle: 400 });
@@ -149,6 +149,30 @@ test("refusal (agy's quota exhaustion) is reported as a quota error, not retried
   assert.match(a.errorMessage, /quota exhausted.*refusal/);
   assert.equal(a.usage.output, 34, "what agy billed before failing is still recorded");
   assert.equal(env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes("SCRIPT:refusal")).length, 1, "pi must not auto-retry it");
+});
+
+test("an error agy reports as its own reply ends the turn as an error, not resent", async () => {
+  // agy's text may carry words pi retries on (503, unavailable): the error message must not
+  for (const script of ["warn404", "warn503"]) {
+    const { session } = await createSession(env, { settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } } });
+    const sent = () => env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes(`SCRIPT:${script}`)).length;
+    await session.prompt(`SCRIPT:${script}`);
+    await until(() => !session.isStreaming, 5000);
+    const a = assistants(session).at(-1);
+    assert.equal(a.stopReason, "error", script);
+    assert.match(a.content[0].text, /^\n⚠ [A-Z_]+ \(code \d+\)/, "agy's own text stays visible");
+    assert.equal(isRetryableAssistantError(a), false, a.errorMessage);
+    assert.equal(sent(), 1, `${script}: pi must not resend it`);
+    // the user may send the very same text again (or Pi Web's Continue text)
+    await session.prompt(`SCRIPT:${script}`);
+    assert.equal(sent(), 2, script);
+    await session.prompt("continue please");
+    assert.match(lastText(session), /continue please$/, script);
+  }
+  // a normal reply that merely mentions the sign is not an error
+  const { session } = await createSession(env);
+  await session.prompt("⚠ careful");
+  assert.equal(assistants(session).at(-1).stopReason, "stop");
 });
 
 test("question requests go to a select dialog even in yolo mode", async () => {

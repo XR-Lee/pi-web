@@ -13,6 +13,9 @@ const BATCH_MAX_MS = 150;
 const QUOTA_MESSAGE = "Antigravity quota exhausted (agy stopReason: refusal). Wait for the quota to reset or switch models.";
 // agy never sees pi's tool list: a session without write-capable tools says so in words. Advisory, per request.
 const READ_ONLY_NOTE = "[pi: read-only session. For this request, do not modify files or run commands that change anything.]";
+// agy already retried before giving up, and a resend could repeat its actions: no retry keywords
+// here (pi's, pi-web's or compaction's), whatever agy's own text says. Its text stays in the reply.
+const REPORTED_ERROR = "agy gave up after its own attempts; see its reply for the reason. Not sent again automatically.";
 
 /** What the provider needs from its extension instance. */
 export interface Instance extends SessionOwner {
@@ -282,12 +285,22 @@ async function applyPayloadHook(options: SimpleStreamOptions, payload: { session
   return replaced && Array.isArray(replaced.prompt) ? replaced : payload;
 }
 
+/**
+ * agy reports a model error it gave up on (after its own retries) as a reply of its own, e.g.
+ * "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n", and ends the turn normally.
+ */
+function isAgyErrorReply(msg: AssistantMessage): boolean {
+  const [only, ...rest] = msg.content;
+  return !rest.length && only?.type === "text" && /^\n⚠ [^\n]+\n$/.test(only.text);
+}
+
 /** How a turn ended, for chat and maintenance requests alike. */
-function turnOutcome(turn: Turn, item: { result?: any; error?: Error }): { done: "stop" | "length" } | { fail: "error" | "aborted"; message: string } {
+function turnOutcome(turn: Turn, item: { result?: any; error?: Error }, msg: AssistantMessage): { done: "stop" | "length" } | { fail: "error" | "aborted"; message: string } {
   const stop = item.result?.stopReason;
   if (item.error) return { fail: "error", message: item.error.message };
   if (turn.cancelled || stop === "cancelled") return { fail: "aborted", message: "Cancelled" };
   if (stop === "refusal") return { fail: "error", message: QUOTA_MESSAGE };
+  if (stop === "end_turn" && isAgyErrorReply(msg)) return { fail: "error", message: REPORTED_ERROR };
   return { done: stop === "max_tokens" || stop === "max_turn_requests" ? "length" : "stop" };
 }
 
@@ -327,7 +340,7 @@ async function pump(rt: Runtime, s: AcpSession, turn: Turn, writer: Writer, file
           acp: addUsage(turn.carriedUsage, item.result?.usage),
           ...(turn.carriedUsage ? { carried: true } : {}),
         };
-        const end = turnOutcome(turn, item);
+        const end = turnOutcome(turn, item, writer.msg);
         if ("fail" in end) {
           if (end.fail === "aborted") return failWith(rt, file, b, writer, "aborted", end.message);
           if (item.error) b.failedKey = turn.promptKey;
@@ -451,10 +464,11 @@ async function runEphemeral(rt: Runtime, model: Model<any>, messages: any[], opt
       if (item.kind === "end") {
         turn.closed = true;
         const usage = { used: session.usage.used, acp: item.result?.usage };
-        const end = turnOutcome(turn, item);
+        const end = turnOutcome(turn, item, writer.msg);
         // pi saves only a "stop" summary: a refused or cut-off one must not become a checkpoint
         if ("done" in end) writer.done(end.done, usage);
-        else writer.fail(end.fail, end.message, end.fail === "aborted" ? undefined : usage);
+        // agy's text is not shown for maintenance requests: say what happened instead of pointing at it
+        else writer.fail(end.fail, end.message === REPORTED_ERROR ? "agy reported an error after its own attempts; no summary was produced." : end.message, end.fail === "aborted" ? undefined : usage);
         return;
       }
       if (item.kind === "update") appendChunk(writer, item.update);
