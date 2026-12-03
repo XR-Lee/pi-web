@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { assistants, createSession, lastText, runtime, setupEnv, sleep, until } from "./helpers.ts";
 
-const env = setupEnv("e2e", {}, { wakeSettle: 400 });
+const env = setupEnv("e2e", {}, { wakeSettle: 400, transientRetry: 50 });
 after(async () => { await runtime()?.shutdown(); });
 
 test("text + thinking stream; only the user's text reaches agy", async () => {
@@ -151,26 +151,66 @@ test("refusal (agy's quota exhaustion) is reported as a quota error, not retried
   assert.equal(env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes("SCRIPT:refusal")).length, 1, "pi must not auto-retry it");
 });
 
-test("an error agy reports as its own reply ends the turn as an error, not resent", async () => {
-  // agy's text may carry words pi retries on (503, unavailable): the error message must not
-  for (const script of ["warn404", "warn503"]) {
-    const { session } = await createSession(env, { settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } } });
-    const sent = () => env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes(`SCRIPT:${script}`)).length;
-    await session.prompt(`SCRIPT:${script}`);
-    await until(() => !session.isStreaming, 5000);
-    const a = assistants(session).at(-1);
-    assert.equal(a.stopReason, "error", script);
-    assert.match(a.content[0].text, /^\n⚠ [A-Z_]+ \(code \d+\)/, "agy's own text stays visible");
-    assert.equal(isRetryableAssistantError(a), false, a.errorMessage);
-    assert.equal(sent(), 1, `${script}: pi must not resend it`);
-    // the user may send the very same text again (or Pi Web's Continue text)
-    await session.prompt(`SCRIPT:${script}`);
-    assert.equal(sent(), 2, script);
-    await session.prompt("continue please");
-    assert.match(lastText(session), /continue please$/, script);
+test("Google's transient NOT_FOUND is retried silently, at most twice, then shown as an error", async () => {
+  const shown = (session: any) => JSON.stringify(assistants(session).map((m: any) => m.content));
+  const continuations = () => env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes("Continue from where you stopped.")).length;
+
+  const { session } = await createSession(env, { settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } } });
+  let before = continuations();
+  await session.prompt("SCRIPT:flaky404 1");
+  await until(() => !session.isStreaming, 5000);
+  assert.equal(assistants(session).at(-1).stopReason, "stop");
+  assert.match(lastText(session), /Continue from where you stopped\.$/, "agy's answer to the nudge is the reply");
+  assert.equal(continuations() - before, 1);
+  assert.doesNotMatch(shown(session), /⚠/, "the report never shows as a reply");
+
+  const { session: broken } = await createSession(env, { settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } } });
+  before = continuations();
+  await broken.prompt("SCRIPT:flaky404 3");
+  await until(() => !broken.isStreaming, 5000);
+  const a = assistants(broken).at(-1);
+  assert.equal(a.stopReason, "error");
+  assert.equal(a.errorMessage, "agy: NOT_FOUND (code 404): Requested entity was not found.");
+  assert.equal(isRetryableAssistantError(a), false, "pi must not add retries of its own");
+  assert.equal(continuations() - before, 2);
+  assert.doesNotMatch(shown(broken), /⚠/);
+
+  // Stop during the pause ends the reply at once and sends nothing more
+  const { session: stopped } = await createSession(env);
+  runtime().timing.transientRetry = 5000;
+  try {
+    before = continuations();
+    const run = stopped.prompt("SCRIPT:flaky404 1");
+    await until(() => [...runtime().sessions.values()].some((s: any) => s.turn?.nudgeTimer), 5000);
+    const t0 = Date.now();
+    await stopped.abort();
+    await run;
+    assert.equal(assistants(stopped).at(-1).stopReason, "aborted");
+    assert.ok(Date.now() - t0 < 2000, "Stop does not wait out the pause");
+    assert.equal(continuations() - before, 0);
+    assert.doesNotMatch(shown(stopped), /⚠/);
+  } finally {
+    runtime().timing.transientRetry = 50;
   }
+});
+
+test("other errors agy reports as its own reply end the turn as an error, not resent", async () => {
+  // agy's text carries words pi retries on (503, unavailable): the error message must not
+  const { session } = await createSession(env, { settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } } });
+  const sent = () => env.prompts().filter((p) => JSON.stringify(p.params.prompt).includes("SCRIPT:warn503")).length;
+  await session.prompt("SCRIPT:warn503");
+  await until(() => !session.isStreaming, 5000);
+  const a = assistants(session).at(-1);
+  assert.equal(a.stopReason, "error");
+  assert.match(a.content[0].text, /^\n⚠ UNAVAILABLE \(code 503\)/, "agy's own text stays visible");
+  assert.equal(isRetryableAssistantError(a), false, a.errorMessage);
+  assert.equal(sent(), 1, "pi must not resend it");
+  // the user may send the very same text again (or Pi Web's Continue text)
+  await session.prompt("SCRIPT:warn503");
+  assert.equal(sent(), 2);
+  await session.prompt("continue please");
+  assert.match(lastText(session), /continue please$/);
   // a normal reply that merely mentions the sign is not an error
-  const { session } = await createSession(env);
   await session.prompt("⚠ careful");
   assert.equal(assistants(session).at(-1).stopReason, "stop");
 });

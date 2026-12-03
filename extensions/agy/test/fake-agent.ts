@@ -45,6 +45,7 @@ function serve() {
   /** mcpServers from session/new|resume, as agy keeps them per session. */
   const mcpServers = new Map<string, any[]>();
   let slowCompact = false;
+  const flaky = new Map<string, number>();
 
   const send = (m: any) => process.stdout.write(JSON.stringify(m) + "\n");
   const update = (sessionId: string, u: any) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
@@ -100,6 +101,17 @@ function serve() {
     }
     const script = /SCRIPT:(\w+)/.exec(text)?.[1];
     const cwd = "/tmp/fake-ws";
+    // SCRIPT:flaky404 N: like Google's backend via agy, the next N prompts end in its NOT_FOUND report
+    const flakyN = /SCRIPT:flaky404 (\d+)/.exec(text);
+    if (flakyN) flaky.set(sessionId, Number(flakyN[1]));
+    if ((flaky.get(sessionId) ?? 0) > 0) {
+      flaky.set(sessionId, flaky.get(sessionId)! - 1);
+      // agy acts before every failure: that must not renew the retry budget
+      u({ sessionUpdate: "tool_call", toolCallId: `fl${++counter}`, kind: "read", title: "Read x", status: "completed" });
+      await sleep(200);
+      u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" } });
+      return finish("end_turn");
+    }
     switch (script) {
       case "slowcompact": // the next /compact takes a second, unless a prompt takes over
         slowCompact = true;
@@ -109,9 +121,6 @@ function serve() {
         u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } });
         finish("refusal");
         break;
-      case "warn404": // like agy: a model error it gave up on arrives as its own reply
-        u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" } });
-        return finish("end_turn");
       case "warn503": // the same after a tool, with words pi's auto-retry reacts to
         u({ sessionUpdate: "tool_call", toolCallId: "w5", kind: "read", title: "Read x", status: "completed" });
         await sleep(200);

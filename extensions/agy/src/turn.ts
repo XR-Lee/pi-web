@@ -17,6 +17,8 @@ export const TIMING = {
   wakeSettle: 2_000,
   /** Fallback when agy goes quiet without a closing usage_update. It can generate silently for minutes. */
   wakeQuiet: 120_000,
+  /** Pause before nudging agy after Google's transient NOT_FOUND; doubled for the second nudge. */
+  transientRetry: 1_500,
   /** agy can drop a background command's final status: stop holding the reply after this much silence. */
   holdSilent: 30 * 60_000,
 };
@@ -73,7 +75,8 @@ export class AsyncQueue<T> {
 
 export type TurnItem =
   | { kind: "update"; update: any }
-  | { kind: "end"; result?: any; error?: Error }
+  /** `report`: agy's own error report that ended the turn (see Turn.hold), without the ⚠ framing. */
+  | { kind: "end"; result?: any; error?: Error; report?: string }
   | { kind: "yield" };
 
 /**
@@ -112,6 +115,13 @@ export class Turn {
   /** Usage reported by prompts a steer superseded; added to the final prompt's. */
   carriedUsage: any;
   wakeTimer: NodeJS.Timeout | undefined;
+  /** agy text that may be its own error report ("\n⚠ …\n"), held until something else follows. */
+  report = "";
+  /** At the start of a model call (as far as updates tell): only there does agy put its report. */
+  private fresh = true;
+  /** Nudges after a transient error in this turn (at most two). */
+  nudges = 0;
+  nudgeTimer: NodeJS.Timeout | undefined;
   readonly abort = new AbortController();
   /** Monotonic (performance.now): host sleep and wall-clock changes are not agy silence. */
   lastActivity = performance.now();
@@ -129,6 +139,42 @@ export class Turn {
     else if (event === "command-done") this.phase = "grace";
     // after the answer agy generates its next step
     else if (this.phase === "settle") this.phase = "quiet";
+  }
+
+  /**
+   * agy reports a model error it gave up on as a lone text reply "\n⚠ <error>\n" and ends the turn.
+   * Hold such text back at the start of a model call; true if this chunk was held.
+   */
+  hold(u: any): boolean {
+    const text = u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text" ? u.content.text : undefined;
+    if (text === undefined || !(this.report || this.fresh) || !/^\n(?:⚠(?: [^\n]*\n?)?)?$/.test(this.report + text)) return false;
+    this.report += text;
+    return true;
+  }
+
+  /** Queue an update for the stream, after any held text (it was not a report then). */
+  push(u: any): void {
+    if (u.content?.type === "text" && !u.content.text) return; // an empty delta says nothing
+    this.release();
+    // tool calls close agy's model call, as usage_update does: text after them starts the next one
+    this.fresh = u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update";
+    this.queue.push({ kind: "update", update: u });
+  }
+
+  /** A model call closed (usage_update) or a new prompt went out. */
+  callStarts(): void {
+    if (!this.report) this.fresh = true;
+  }
+
+  /** Put held text back into the stream. */
+  release(): void {
+    if (this.report) this.queue.push({ kind: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: this.report } } });
+    this.report = "";
+  }
+
+  /** The error agy reported, once its report is complete. */
+  get reported(): string | undefined {
+    return /^\n⚠ ([^\n]+)\n$/.exec(this.report)?.[1];
   }
 
   /** Silence after which agy's own work counts as over; undefined while a tool runs, a question is open, or a prompt is in flight. */

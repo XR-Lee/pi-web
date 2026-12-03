@@ -10,7 +10,10 @@ import { isFinished, isTerminal, mergeToolUpdate, type ToolState } from "./mirro
 import { SubagentHost } from "./subagents.ts";
 import { holdsTurn, runsForever, TIMING, type Timing, Turn } from "./turn.ts";
 
-export const VERSION = "0.6.1";
+export const VERSION = "0.6.2";
+// Google's backend answers this mid-turn now and then (other agy clients report it, mostly on gemini-4-neon).
+const TRANSIENT = /^NOT_FOUND \(code 404\): Requested entity was not found\.$/;
+const TRANSIENT_CONTINUE = "Continue from where you stopped.";
 
 /** ~/.pi/agent/pi-agy-acp/config.json */
 export interface RuntimeConfig {
@@ -513,6 +516,10 @@ export class Runtime {
       this.armWatchdog(s, turn);
     }
     const n = ++turn.latestPrompt;
+    clearTimeout(turn.nudgeTimer); // the user's steer takes over from a pending nudge
+    turn.nudgeTimer = undefined;
+    turn.release();
+    turn.callStarts();
     turn.lastActivity = performance.now();
     turn.phase = "prompt"; // a prompt is in flight again (steer)
     clearTimeout(turn.wakeTimer);
@@ -528,6 +535,19 @@ export class Runtime {
     if (turn.latestPrompt !== n || turn.ended) {
       // superseded by a steer: agy still billed that prompt
       if (!turn.ended) turn.carriedUsage = addUsage(turn.carriedUsage, item.result?.usage);
+      return;
+    }
+    const reported = item.result?.stopReason === "end_turn" ? turn.reported : undefined;
+    if (reported && TRANSIENT.test(reported) && !s.ephemeral && !turn.cancelled && turn.nudges < 2) {
+      // Google's backend 404s mid-turn now and then and agy gives up at once, yet a follow-up in the
+      // same conversation almost always recovers: nudge it, keeping the turn (and pi's reply) open
+      turn.report = "";
+      turn.carriedUsage = addUsage(turn.carriedUsage, item.result?.usage);
+      turn.nudgeTimer = setTimeout(() => {
+        turn.nudgeTimer = undefined;
+        if (turn.ended || turn.cancelled || turn.latestPrompt !== n || this.sessions.get(s.id) !== s) return;
+        this.prompt(s, [{ type: "text", text: TRANSIENT_CONTINUE }]).catch((error: Error) => this.finishTurn(s, turn, { error }));
+      }, (this.timing.transientRetry ?? 1_500) * ++turn.nudges);
       return;
     }
     if (!s.ephemeral && !turn.cancelled && item.result?.stopReason === "end_turn" && [...s.tools.values()].some(holdsTurn)) {
@@ -554,7 +574,10 @@ export class Runtime {
       else t.background = true;
     });
     turn.abort.abort();
-    turn.queue.push({ kind: "end", ...item });
+    const report = turn.reported;
+    if (!report) turn.release();
+    turn.report = "";
+    turn.queue.push({ kind: "end", ...item, ...(report ? { report } : {}) });
   }
 
   /** End the running turn locally (watchdog, close, exit) and ignore whatever agy returns later. */
@@ -565,6 +588,7 @@ export class Runtime {
     clearTimeout(turn.wakeTimer);
     turn.ended = true;
     turn.abort.abort();
+    turn.release(); // without end_turn, held text is not a confirmed report
     turn.queue.push({ kind: "end", error });
   }
 
@@ -598,6 +622,10 @@ export class Runtime {
     s.proc.notify("session/cancel", { sessionId: s.id });
     // no prompt in flight to return "cancelled": end it here (agy stops the background command)
     if (turn.awaitingWake) this.finishTurn(s, turn, { result: turn.endResult });
+    else if (turn.nudgeTimer) {
+      clearTimeout(turn.nudgeTimer);
+      this.finishTurn(s, turn, { result: { stopReason: "cancelled" } });
+    }
   }
 
   private armWatchdog(s: AcpSession, turn: Turn): void {
@@ -669,15 +697,16 @@ export class Runtime {
         if (!isTerminal(state) && (!turn || (turn.awaitingWake && runsForever(state)))) state.background = true;
         s.notifyTool(state.id);
         // updates of shown tools go straight to their mirror waiters, not through the stream
-        if (turn && !s.emitted.has(state.id)) turn.queue.push({ kind: "update", update: u });
+        if (turn && !s.emitted.has(state.id)) turn.push(u);
         break;
       }
       case "agent_message_chunk":
       case "agent_thought_chunk":
       case "plan":
-        turn?.queue.push({ kind: "update", update: u });
+        if (turn && !turn.hold(u)) turn.push(u);
         break;
       case "usage_update":
+        turn?.callStarts();
         s.usage = { used: u.used, size: u.size };
         this.noteContextWindow(s, u.size);
         break;

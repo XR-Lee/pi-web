@@ -140,6 +140,7 @@ export default function piAgyAcp(pi: ExtensionAPI) {
     if (!s || !turn || turn.ended || !text || text.startsWith("/") || text.startsWith("<skill ") || event.images?.length) return { action: "continue" };
     const hash = inputHash(text);
     turn.delivered.push(hash);
+    turn.release(); // text before the steer stays before it
     if (turn.pumping) turn.queue.push({ kind: "yield" });
     rt.debug.write("steer", { sessionId: s.id });
     rt.prompt(s, [{ type: "text", text }]).catch(() => {
