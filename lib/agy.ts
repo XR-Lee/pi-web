@@ -52,8 +52,13 @@ export function agyExtensionPaths(settings: SettingsManager, agentDir = getAgent
   return isAgyEnabled(agentDir) && !isAgyPackageInstalled(settings) ? [AGY_EXTENSION_PATH] : [];
 }
 
+/** Candidate executable filenames for `agy` in a PATH or bin directory. */
+export function agyExecutableNames(platform: NodeJS.Platform = process.platform): readonly string[] {
+  return platform === "win32" ? ["agy.exe", "agy"] : ["agy"];
+}
+
 /** The `agy` CLI, found like the extension's `Runtime.agyPath()` (`extensions/agy/src/runtime.ts`). */
-export function findAgyCli(agentDir = getAgentDir()): string | null {
+export function findAgyCli(agentDir = getAgentDir(), platform: NodeJS.Platform = process.platform): string | null {
   let configured: unknown;
   try {
     const home = process.env.PI_AGY_ACP_HOME ?? join(agentDir, "pi-agy-acp");
@@ -61,9 +66,13 @@ export function findAgyCli(agentDir = getAgentDir()): string | null {
   } catch {
     // no config
   }
+  const names = agyExecutableNames(platform);
   const candidates = [typeof configured === "string" ? configured : undefined, process.env.PI_AGY_BIN];
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) if (dir) candidates.push(join(dir, "agy"));
-  candidates.push(join(homedir(), ".local", "bin", "agy"));
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const name of names) candidates.push(join(dir, name));
+  }
+  for (const name of names) candidates.push(join(homedir(), ".local", "bin", name));
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {

@@ -39,11 +39,24 @@ function bridge(): Bridge | undefined {
 const serverName = (piSessionId: string) => `pi_${crypto.createHash("sha256").update(piSessionId).digest("hex").slice(0, 16)}`;
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const isNamedPipe = (endpoint: string) => /^\\\\[.?]\\pipe\\/i.test(endpoint);
 
-/** One per pi process (lives on the runtime): the socket agy's helper processes connect to. */
+/** IPC endpoint for agy's MCP relay: a Unix socket on POSIX, a named pipe on Windows. */
+export function subagentSocketPath(
+  home: string,
+  pid = process.pid,
+  platform: NodeJS.Platform = process.platform,
+  nonce = crypto.randomBytes(12).toString("hex"),
+): string {
+  if (platform === "win32") return `\\\\.\\pipe\\pi-agy-agents-${pid}-${nonce}`;
+  return path.join(home, `agents-${pid}.sock`);
+}
+
+/** One per pi process (lives on the runtime): the IPC endpoint agy's helper processes connect to. */
 export class SubagentHost {
   readonly socket: string;
   private server: net.Server | undefined;
+  private listening: Promise<boolean> | undefined;
   /** MCP server token → the pi session it was started for, and back. */
   private readonly tokens = new Map<string, string>();
   private readonly tokenOf = new Map<string, string>();
@@ -51,16 +64,16 @@ export class SubagentHost {
   private readonly log: (kind: string, data: unknown) => void;
 
   constructor(home: string, sessions: Map<string, AcpSession>, log: (kind: string, data: unknown) => void) {
-    this.socket = path.join(home, `agents-${process.pid}.sock`);
+    this.socket = subagentSocketPath(home);
     this.sessions = sessions;
     this.log = log;
   }
 
   /** `mcpServers` for session/new or session/resume: ours where pi-web lets this pi session delegate. */
-  mcpServers(piSessionId: string | undefined): any[] {
+  async mcpServers(piSessionId: string | undefined): Promise<any[]> {
     const b = bridge();
     if (!b || !piSessionId || !b.available(piSessionId)) return [];
-    this.listen();
+    if (!(await this.listen())) return [];
     // one token per pi session: agy suffixes the tool names of a server whose config changed
     let token = this.tokenOf.get(piSessionId);
     if (!token) {
@@ -71,19 +84,55 @@ export class SubagentHost {
     return [{ name: serverName(piSessionId), command: process.execPath, args: [CLI, "mcp", this.socket], env: [{ name: "PI_AGY_MCP_TOKEN", value: token }] }];
   }
 
-  private listen(): void {
-    if (this.server) return;
-    fs.mkdirSync(path.dirname(this.socket), { recursive: true }); // a fresh install has no home yet
-    fs.rmSync(this.socket, { force: true }); // left by a crashed process with our pid
-    const server = net.createServer((c) => this.connection(c));
-    server.on("error", (err) => {
-      this.log("agents-socket", String(err));
-      if (this.server === server) this.server = undefined; // the next session tries again
+  close(): void {
+    this.server?.close();
+    this.server = undefined;
+  }
+
+  private listen(): Promise<boolean> {
+    if (this.server) return Promise.resolve(true);
+    if (this.listening) return this.listening;
+    const namedPipe = isNamedPipe(this.socket);
+    const pending = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        this.log("agents-socket", String(err));
+        if (!settled) { settled = true; resolve(false); }
+      };
+      if (!namedPipe) {
+        try {
+          fs.mkdirSync(path.dirname(this.socket), { recursive: true }); // a fresh install has no home yet
+          fs.rmSync(this.socket, { force: true }); // left by a crashed process with our pid
+        } catch (err) {
+          return fail(err);
+        }
+      }
+      const server = net.createServer((c) => this.connection(c));
+      server.on("error", (err) => {
+        if (!settled) return fail(err);
+        this.log("agents-socket", String(err));
+        if (this.server === server) this.server = undefined; // the next session tries again
+      });
+      server.once("close", () => {
+        if (this.server === server) this.server = undefined;
+      });
+      server.once("listening", () => {
+        settled = true;
+        this.server = server;
+        server.unref();
+        if (!namedPipe) process.once("exit", () => fs.rmSync(this.socket, { force: true }));
+        resolve(true);
+      });
+      try {
+        server.listen(this.socket);
+      } catch (err) {
+        fail(err);
+      }
+    }).finally(() => {
+      if (this.listening === pending) this.listening = undefined;
     });
-    server.listen(this.socket);
-    server.unref();
-    process.once("exit", () => fs.rmSync(this.socket, { force: true }));
-    this.server = server;
+    this.listening = pending;
+    return pending;
   }
 
   private connection(c: net.Socket): void {

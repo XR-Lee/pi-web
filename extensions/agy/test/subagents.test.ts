@@ -1,8 +1,12 @@
 // agy calls the pi-web subagent bridge through the real MCP relay.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import readline from "node:readline";
 import { after, test } from "node:test";
-import { SubagentHost } from "../src/subagents.ts";
+import { SubagentHost, subagentSocketPath } from "../src/subagents.ts";
 import { createSession, lastText, runtime, setupEnv } from "./helpers.ts";
 
 const env = setupEnv("subagents");
@@ -229,15 +233,87 @@ test("a pi-web host with only the v1 bridge gets no MCP server", async () => {
   }
 });
 
-test("each pi session mounts one fixed config; a fresh install gets the socket's directory", () => {
+test("each pi session mounts one fixed config; a fresh install gets the socket's directory", async () => {
   const home = `${env.root}/fresh/home`;
   // UUIDv7 ids created within a minute share their first 8 hex digits
   const [a, b] = ["00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000002"];
   allowed.add(a).add(b);
   const host = new SubagentHost(home, new Map(), () => {});
-  assert.equal(host.mcpServers(a)[0].name, "pi_22f89e6d27b4acfe", "changing this breaks tool names in existing histories");
-  assert.ok(fs.existsSync(home));
-  assert.notEqual(host.mcpServers(b)[0].name, host.mcpServers(a)[0].name);
-  // agy suffixes a server whose config changed, even only its token
-  assert.deepEqual(host.mcpServers(a), host.mcpServers(a));
+  try {
+    const first = await host.mcpServers(a);
+    assert.equal(first[0].name, "pi_22f89e6d27b4acfe", "changing this breaks tool names in existing histories");
+    if (process.platform !== "win32") assert.ok(fs.existsSync(home));
+    assert.notEqual((await host.mcpServers(b))[0].name, first[0].name);
+    // agy suffixes a server whose config changed, even only its token
+    assert.deepEqual(await host.mcpServers(a), first);
+  } finally {
+    host.close();
+  }
+});
+
+test("subagentSocketPath uses an unpredictable named pipe on Windows and a .sock file on POSIX", () => {
+  const winA = subagentSocketPath("C:\\Users\\alice\\.pi\\agent\\pi-agy-acp", 4321, "win32");
+  const winB = subagentSocketPath("C:\\Users\\alice\\.pi\\agent\\pi-agy-acp", 4321, "win32");
+  assert.match(winA, /^\\\\\.\\pipe\\pi-agy-agents-4321-[0-9a-f]{24}$/);
+  assert.notEqual(winA, winB, "each host picks a fresh random pipe suffix");
+  assert.equal(subagentSocketPath("/tmp/pi-agy-acp", 4321, "linux"), path.join("/tmp/pi-agy-acp", "agents-4321.sock"));
+});
+
+test("mcpServers returns [] when the relay endpoint fails to bind, then retries", async () => {
+  const blocked = path.join(env.root, "not-a-dir");
+  const sid = "00000000-0000-7000-8000-000000000003";
+  allowed.add(sid);
+  const errors: string[] = [];
+  const host = new SubagentHost(blocked, new Map(), (kind, data) => errors.push(`${kind}:${data}`));
+  try {
+    if (process.platform === "win32") {
+      const blocker = net.createServer();
+      await new Promise<void>((resolve, reject) => blocker.once("listening", resolve).once("error", reject).listen(host.socket));
+      try {
+        assert.deepEqual(await host.mcpServers(sid), []);
+      } finally {
+        await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      }
+    } else {
+      fs.writeFileSync(blocked, "file");
+      assert.deepEqual(await host.mcpServers(sid), []);
+      fs.rmSync(blocked);
+    }
+    assert.ok(errors.some((e) => e.startsWith("agents-socket:")));
+    assert.equal((await host.mcpServers(sid)).length, 1, "a later session retries once the endpoint is free");
+  } finally {
+    host.close();
+  }
+});
+
+test("spawned pi-agent helper completes an MCP initialize round trip directly against SubagentHost", async () => {
+  const home = path.join(env.root, "direct-relay");
+  const sid = "00000000-0000-7000-8000-000000000004";
+  allowed.add(sid);
+  const host = new SubagentHost(home, new Map(), () => {});
+  try {
+    const [cfg] = await host.mcpServers(sid);
+    assert.ok(cfg, "host returned MCP server config");
+    const envVars = Object.fromEntries(cfg.env.map((e: { name: string; value: string }) => [e.name, e.value]));
+    const child = spawn(cfg.command, cfg.args, { env: { ...process.env, ...envVars }, stdio: ["pipe", "pipe", "pipe"] });
+    try {
+      const response = await new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out waiting for MCP initialize response")), 5000);
+        readline.createInterface({ input: child.stdout }).once("line", (line) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(line));
+        });
+        child.once("error", (err) => { clearTimeout(timer); reject(err); });
+        child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`helper exited early with ${code}`)); });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`);
+      });
+      assert.equal(response.id, 1);
+      assert.equal(response.result?.serverInfo?.name, "pi");
+    } finally {
+      child.stdin.end();
+      child.kill();
+    }
+  } finally {
+    host.close();
+  }
 });

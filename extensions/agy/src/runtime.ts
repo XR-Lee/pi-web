@@ -15,6 +15,10 @@ export const VERSION = "0.6.2";
 const TRANSIENT = /^NOT_FOUND \(code 404\): Requested entity was not found\.$/;
 const TRANSIENT_CONTINUE = "Continue from where you stopped.";
 
+export function agyExecutableNames(platform: NodeJS.Platform = process.platform): readonly string[] {
+  return platform === "win32" ? ["agy.exe", "agy"] : ["agy"];
+}
+
 /** ~/.pi/agent/pi-agy-acp/config.json */
 export interface RuntimeConfig {
   agyPath?: string;
@@ -254,12 +258,16 @@ export class Runtime {
 
   private cachedAgyPath?: { key: string; path: string };
 
-  agyPath(): string | undefined {
-    const key = `${process.cwd()}\0${this.config.agyPath ?? ""}\0${process.env.PI_AGY_BIN ?? ""}\0${process.env.PATH ?? ""}`;
+  agyPath(platform: NodeJS.Platform = process.platform): string | undefined {
+    const key = `${platform}\0${process.cwd()}\0${this.config.agyPath ?? ""}\0${process.env.PI_AGY_BIN ?? ""}\0${process.env.PATH ?? ""}`;
     if (this.cachedAgyPath?.key === key) return this.cachedAgyPath.path;
+    const names = agyExecutableNames(platform);
     const candidates = [this.config.agyPath, process.env.PI_AGY_BIN];
-    for (const dir of (process.env.PATH ?? "").split(path.delimiter)) if (dir) candidates.push(path.join(dir, "agy"));
-    candidates.push(path.join(os.homedir(), ".local/bin/agy"));
+    for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+      if (!dir) continue;
+      for (const name of names) candidates.push(path.join(dir, name));
+    }
+    for (const name of names) candidates.push(path.join(os.homedir(), ".local", "bin", name));
     for (const candidate of candidates) {
       if (typeof candidate !== "string" || !candidate) continue;
       const c = path.resolve(candidate);
@@ -394,7 +402,7 @@ export class Runtime {
       let res;
       try {
         res = await proc.request(id ? "session/resume" : "session/new", {
-          sessionId: id, cwd, mcpServers: this.agents.mcpServers(owner?.sessionId()),
+          sessionId: id, cwd, mcpServers: await this.agents.mcpServers(owner?.sessionId()),
         }, 60_000);
       } catch (err) {
         // Only a definitive rejection of this session warrants replay. Keep the binding on transport failures.

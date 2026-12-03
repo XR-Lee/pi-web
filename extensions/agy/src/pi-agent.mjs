@@ -1,4 +1,4 @@
-// Helper agy runs on pi-agy-acp's behalf; it talks to the pi process over a unix socket.
+// Helper agy runs on pi-agy-acp's behalf; it talks to the pi process over a Unix socket or Windows named pipe.
 //   mcp <socket>                     agy's stdio MCP server (token in PI_AGY_MCP_TOKEN), relayed to pi
 import net from "node:net";
 

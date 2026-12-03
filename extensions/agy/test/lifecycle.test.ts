@@ -250,6 +250,36 @@ test("a host-relative executable starts in chat and probe directories", async ()
   assert.ok(s.proc.alive);
 });
 
+test("Runtime.agyPath finds agy.exe on Windows PATH and matches findAgyCli", async () => {
+  await createSession(env);
+  const rt = runtime();
+  const bin = fs.mkdtempSync(path.join(env.root, "win-bin-"));
+  const exe = path.join(bin, "agy.exe");
+  const bare = path.join(bin, "agy");
+  fs.writeFileSync(exe, "");
+  fs.chmodSync(exe, 0o755);
+  const previous = { agyPath: rt.config.agyPath, bin: process.env.PI_AGY_BIN, path: process.env.PATH, home: process.env.PI_AGY_ACP_HOME };
+  rt.config.agyPath = undefined;
+  delete process.env.PI_AGY_BIN;
+  process.env.PI_AGY_ACP_HOME = path.join(env.root, "no-config");
+  process.env.PATH = bin;
+  try {
+    const { findAgyCli } = await host.import<any>("../../../lib/agy.ts");
+    assert.equal(rt.agyPath("win32"), exe);
+    assert.equal(findAgyCli(undefined, "win32"), exe);
+    fs.writeFileSync(bare, "");
+    fs.chmodSync(bare, 0o755);
+    assert.equal(rt.agyPath("win32"), exe);
+    assert.equal(rt.agyPath("linux"), bare);
+  } finally {
+    rt.config.agyPath = previous.agyPath;
+    for (const [key, value] of [["PI_AGY_BIN", previous.bin], ["PATH", previous.path], ["PI_AGY_ACP_HOME", previous.home]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("synchronous host exit removes unfinished probe directories", () => {
   const tmp = fs.mkdtempSync(path.join(env.root, "tmp-"));
   const url = new URL("../src/runtime.ts", import.meta.url).href;
