@@ -1,13 +1,16 @@
 // pi-agy-acp: Antigravity CLI (`agy acp`) as the pi provider "antigravity".
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import { createProvider } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type BindingFile, inputHash } from "./bindings.ts";
 import { PROVIDER_ID, toPiModels } from "./catalog.ts";
 import { MIRROR_TOOLS, mirrorResult } from "./mirror.ts";
 import { compactAgy, createStreamSimple, type Instance } from "./provider.ts";
 import { type AcpSession, getRuntime, type Runtime } from "./runtime.ts";
+import { readAccount, readSpend, usageReport } from "./usage.ts";
 
 const MIRROR_LABELS: Record<string, string> = {
   agy_bash: "agy command",
@@ -21,7 +24,7 @@ const MIRROR_LABELS: Record<string, string> = {
 /** pi's write-capable built-ins; a session with none active is read-only (pi-web's preset uses the same rule). */
 const WRITE_TOOLS = ["bash", "powershell", "edit", "write"];
 
-const SUBCOMMANDS = ["status", "models refresh", "login", "new", "compact", "debug on", "debug off", "restart"];
+const SUBCOMMANDS = ["status", "usage", "models refresh", "login", "new", "compact", "debug on", "debug off", "restart"];
 
 export default function piAgyAcp(pi: ExtensionAPI) {
   const rt = getRuntime();
@@ -161,9 +164,9 @@ export default function piAgyAcp(pi: ExtensionAPI) {
     ctx = c;
     if (!isOurModel()) return;
     try {
-      if (await compact(event.signal) === "busy") c.ui?.notify?.("agy is still working: only pi's history is compacted this time.", "warning");
+      if (await compact(event.signal) === "busy") c.ui?.notify?.("agy is still working, so only this chat's history was compacted.", "warning");
     } catch (err) {
-      if (!event.signal?.aborted) c.ui?.notify?.(`agy /compact failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+      if (!event.signal?.aborted) c.ui?.notify?.(`Couldn't compact agy's context (${err instanceof Error ? err.message : String(err)}). This chat's history is still compacted.`, "warning");
     }
   });
 
@@ -182,7 +185,7 @@ export default function piAgyAcp(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("agy", {
-    description: "Antigravity: status | models refresh | login | new | compact | debug on|off | restart",
+    description: "Antigravity: status | usage | models refresh | login | new | compact | debug on|off | restart",
     getArgumentCompletions: (prefix: string) => SUBCOMMANDS.filter((i) => i.startsWith(prefix)).map((value) => ({ value, label: value })),
     handler: async (args, c) => {
       ctx = c;
@@ -195,10 +198,28 @@ export default function piAgyAcp(pi: ExtensionAPI) {
       try {
         switch (sub) {
           case "status": return notify(status(rt, session));
+          case "usage": {
+            const command = rt.agyPath();
+            if (!command) return notify("agy is not installed. Install the Antigravity CLI.", "error");
+            notify("Checking quota…");
+            const now = Date.now();
+            const [{ out, failed }, spend, spans] = await Promise.all([
+              new Promise<{ out: string; failed?: string }>((resolve) => {
+                execFile(command, ["usage", "--json"], { env: rt.childEnv(), timeout: 60_000 }, (e, out, err) => resolve({
+                  out: String(out),
+                  failed: !e ? undefined : e.killed ? "agy did not answer within a minute." : String(err).trim() || String(out).trim() || e.message,
+                }));
+              }),
+              readSpend(path.join(getAgentDir(), "sessions"), now - 7 * 86_400_000),
+              readAccount(path.join(os.homedir(), ".gemini/agy-swap/history-v1.jsonl"), now),
+            ]);
+            const text = !failed && usageReport(out, { now, spend, spans });
+            return text ? notify(text) : notify(`Couldn't get quota.${tail(failed ?? out)}`, "error");
+          }
           case "models": {
-            notify("Probing agy models and thinking levels…");
+            notify("Refreshing the model list…");
             const cat = await rt.refreshCatalog();
-            return notify(`Updated ${cat.models.length} models: ${cat.models.map((m) => m.id).join(", ")}`);
+            return notify(`Model list updated: ${cat.models.length} models.`);
           }
           case "login": return await login(rt, c);
           case "new": {
@@ -210,26 +231,26 @@ export default function piAgyAcp(pi: ExtensionAPI) {
             rt.store.save(f);
             session = undefined;
             await release;
-            return notify("Detached from the agy session; the next message starts a new one with the conversation transcript.");
+            return notify("Your next message starts a new agy conversation. This chat is kept and passed along.");
           }
           case "compact": {
             if (!isOurModel()) return notify("Select an Antigravity model first.", "warning");
-            notify("Asking agy to compact its context (this cannot be stopped; your next message interrupts it)…");
+            notify("Compacting agy's context… Sending a message interrupts it.");
             const result = await compact();
-            if (result === "none") return notify("No agy session for this conversation yet.");
-            if (result === "busy") return notify("agy is still working; try again when it has finished.", "warning");
-            return notify("agy compacted its context. The context ring updates with the next reply; pi's own history is unchanged.");
+            if (result === "none") return notify("Nothing to compact: agy has not been used in this chat yet.");
+            if (result === "busy") return notify("agy is still working. Try again when it is done.", "warning");
+            return notify("agy's context is compacted. This chat is unchanged.");
           }
           case "debug": {
-            if (arg === "off") { rt.debug.disable(); return notify("ACP capture off"); }
-            return notify(`ACP capture on: ${rt.debug.enable()}`);
+            if (arg === "off") { rt.debug.disable(); return notify("Debug log off."); }
+            return notify(`Debug log on: ${rt.debug.enable()}`);
           }
           case "restart": {
             if (session) await rt.closeSession(session.id, session);
             else await rt.releaseOwner(inst);
-            return notify("agy process stopped; it restarts and resumes the session on the next message.");
+            return notify("agy stopped. It starts again with your next message and picks up this chat.");
           }
-          default: return notify(`Unknown subcommand: ${sub}`, "warning");
+          default: return notify(`Unknown command: /agy ${sub}. Type /agy to see the options.`, "warning");
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), "error");
@@ -253,20 +274,23 @@ export default function piAgyAcp(pi: ExtensionAPI) {
 }
 
 function status(rt: Runtime, session: AcpSession | undefined): string {
+  if (!rt.agyPath()) return "agy is not installed. Install the Antigravity CLI.";
+  const level = session?.current("thought_level");
   const lines = [
-    `agy: ${rt.agyPath() ?? "not found"}${session?.agyVersion ? ` v${session.agyVersion}` : ""}`,
-    `Process: ${session?.proc.alive ? `running, pid ${session.proc.pid}` : "not running"}; ${rt.procs.size} live total`,
-    `Subscription: ${rt.catalog.tier ?? "unknown"}`,
-    `Session: ${session ? session.id : "none"}${session ? `, model=${session.current("model")} thought=${session.current("thought_level") ?? "-"}` : ""}`,
-    `ACP capture: ${rt.debug.enabled ? rt.debug.file : "off"}`,
+    `Plan: ${rt.catalog.tier ?? "unknown"}`,
+    session ? `Model: ${session.current("model")}${level ? `, thinking ${level}` : ""}` : "",
+    session?.proc.alive ? `agy: running${session.agyVersion ? ` (v${session.agyVersion})` : ""}` : "agy: starts with your next message",
+    // README: continue it in a terminal with `agy --conversation <id>`
+    session ? `Conversation: ${session.id}` : "",
+    rt.debug.enabled ? `Debug log: ${rt.debug.file}` : "",
   ];
-  return lines.join("\n");
+  return lines.filter(Boolean).join("\n");
 }
 
 /** Official terminal login (`agy acp --login`): show the URL, collect the code, verify. */
 async function login(rt: Runtime, c: any): Promise<void> {
   const command = rt.agyPath();
-  if (!command) return c.ui.notify("agy executable not found.", "error");
+  if (!command) return c.ui.notify("agy is not installed. Install the Antigravity CLI.", "error");
   // Without a display agy prints the URL instead of opening a local browser.
   const child = spawn(command, ["acp", "--login"], { env: rt.childEnv({ DISPLAY: undefined, WAYLAND_DISPLAY: undefined, BROWSER: undefined }), stdio: ["pipe", "pipe", "pipe"] });
   child.stdin.on("error", () => {}); // EPIPE if it already exited; reported via the exit code
@@ -294,21 +318,28 @@ async function loginFlow(rt: Runtime, c: any, child: ReturnType<typeof spawn>, e
     child.stderr!.on("data", onData);
     void exited.then(() => { clearTimeout(timer); resolve(undefined); });
   });
-  if (!url) return c.ui.notify(`agy acp --login did not print a login URL:\n${output().slice(-500)}`, "error");
-  c.ui.notify(`Open in a browser and sign in: ${url}`, "info");
-  const code = await c.ui.input(`Open this link, sign in with your Google account, then paste the authorization code (or the full URL of the page you land on):\n\n${url}`, "Authorization code or callback URL", { timeout: 600_000 });
-  if (!code?.trim()) return c.ui.notify("Login cancelled.", "warning");
+  if (!url) return c.ui.notify(`Sign-in failed: agy gave no sign-in link.${tail(output())}`, "error");
+  // the notice makes the link clickable; the dialog keeps it for when the notice is gone
+  c.ui.notify(`Sign in with Google: ${url}`, "info");
+  const code = await c.ui.input(`Sign in with Google, then paste the code (or the address of the page you land on):\n\n${url}`, "Code or address", { timeout: 600_000 });
+  if (!code?.trim()) return c.ui.notify("Sign-in cancelled.", "warning");
   child.stdin!.write(code.trim() + "\n");
   let timer: NodeJS.Timeout | undefined;
   const result = await Promise.race([exited, new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), 120_000); })]);
   clearTimeout(timer);
-  if (result === "timeout") return c.ui.notify("Timed out waiting for agy to finish logging in.", "error");
-  if (result !== 0) return c.ui.notify(`Login failed (exit ${result}):\n${output().slice(-500)}`, "error");
+  if (result === "timeout") return c.ui.notify("Sign-in timed out. Try again.", "error");
+  if (result !== 0) return c.ui.notify(`Sign-in failed.${tail(output())}`, "error");
   await rt.shutdown(); // next start picks up the new credentials
   try {
     await rt.listSessionIds();
     c.ui.notify("Signed in to Antigravity.", "info");
   } catch (err) {
-    c.ui.notify(`Login verification failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    c.ui.notify(`Signed in, but agy did not respond: ${err instanceof Error ? err.message : String(err)}`, "error");
   }
+}
+
+/** The last few lines of agy's output, for a failure notice. */
+function tail(output: string): string {
+  const lines = output.trim().split("\n").slice(-3).join("\n").slice(-300);
+  return lines ? `\n${lines}` : "";
 }

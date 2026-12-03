@@ -796,7 +796,7 @@ export class Runtime {
     const tier = res?._meta?.antigravity?.tier?.name;
     if (tier) this.catalog.tier = tier;
     if (this.seenVersion && agyVersion && this.seenVersion !== agyVersion) {
-      this.versionNotice = `agy updated from ${this.seenVersion} to ${agyVersion}. Its ACP behavior can change between versions: if replies or tool cards look off, run pi-agy-acp's smoke test.`;
+      this.versionNotice = `agy updated from ${this.seenVersion} to ${agyVersion}. If replies or tool cards look off, the new version may behave differently.`;
     }
     this.seenVersion = agyVersion ?? this.seenVersion;
     const stale = !this.catalog.fetchedAt || this.catalog.agyVersion !== agyVersion || Date.now() - this.catalog.fetchedAt > 24 * 3600_000;

@@ -16,7 +16,16 @@ const AUTHED = process.env.FAKE_AUTH !== "0" || (!!AUTH_FLAG && fs.existsSync(AU
 const args = process.argv.slice(2);
 if (LOG) fs.appendFileSync(LOG, JSON.stringify({ argv: args, cwd: process.cwd(), pid: process.pid }) + "\n");
 
-if (args.includes("--login")) {
+if (args[0] === "usage") {
+  // `agy usage --json`, or a failure such as a signed-out account
+  if (process.env.FAKE_USAGE_FAIL) {
+    process.stderr.write("Error: not signed in\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [
+    { name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.75, reset_time: new Date(Date.now() + 3 * 86_400_000).toISOString() }] },
+  ] } } }) + "\n");
+} else if (args.includes("--login")) {
   process.stdout.write("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=x\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n");
   readline.createInterface({ input: process.stdin }).once("line", (line) => {
     if (LOG) fs.appendFileSync(LOG, JSON.stringify({ login: line }) + "\n");

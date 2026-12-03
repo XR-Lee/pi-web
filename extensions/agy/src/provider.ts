@@ -203,7 +203,7 @@ async function run(registered: Instance, model: Model<any>, messages: any[], opt
       generation?.throwIfAborted();
       if (!session) {
         history = match.anchor >= 0 ? messages.slice(0, match.anchor + 1).filter((m) => m.role !== "system") : splitFresh(messages).history;
-        notice = "The previous agy session no longer exists; started a new one with the earlier conversation transcript.";
+        notice = "The earlier agy conversation is gone, so a new one was started with this chat's history.";
       }
     } else {
       history = splitFresh(messages).history;

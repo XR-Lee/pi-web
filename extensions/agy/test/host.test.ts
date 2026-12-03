@@ -26,8 +26,8 @@ test("a bare /agy offers its subcommands", async () => {
   const { session, mock } = await createSession(env);
   mock.answers.select = (options) => options.find((o) => o === "status");
   await session.prompt("/agy");
-  assert.deepEqual(mock.calls.find((c) => c.method === "select")!.args[1].slice(0, 2), ["status", "models refresh"]);
-  assert.match(mock.calls.filter((c) => c.method === "notify").at(-1)!.args[0], /^agy: .*\nProcess: /);
+  assert.deepEqual(mock.calls.find((c) => c.method === "select")!.args[1].slice(0, 2), ["status", "usage"]);
+  assert.match(mock.calls.filter((c) => c.method === "notify").at(-1)!.args[0], /^Plan: .*\nagy: /);
 });
 
 test("a subagent that loads the extension into its parent's model runtime does not take over the parent", async () => {
@@ -209,7 +209,7 @@ test("pi compaction also compacts the agy session, then summarizes as before", a
 test("/agy compact compacts only the agy session", async () => {
   const { session, mock } = await createSession(env);
   await session.prompt("/agy compact");
-  assert.match(mock.calls.filter((c) => c.method === "notify").at(-1)!.args[0], /No agy session/);
+  assert.match(mock.calls.filter((c) => c.method === "notify").at(-1)!.args[0], /Nothing to compact/);
   await session.prompt("one");
   const sid = promptSid();
   const entries = session.sessionManager.getEntries().length;
@@ -272,4 +272,25 @@ test("/agy compact after a restart resumes the chat's ACP session first", async 
   assert.ok(fresh.some((f) => f.method === "session/resume" && f.params.sessionId === sid));
   assert.ok(fresh.some((f) => f.method === "session/set_config_option" && f.params.configId === "model" && f.params.value === "gemini-3.8-flash"), "resume resets the model: set it before compacting");
   assert.equal(compacts(sid).length, 1);
+});
+
+test("/agy usage shows each quota window, or why it could not", async () => {
+  const { session, mock } = await createSession(env);
+  const last = () => mock.calls.filter((c) => c.method === "notify").at(-1)!;
+  const { PI_CODING_AGENT_DIR: agentDir, HOME: home } = process.env;
+  // this test's sessions and no agy-swap history, not the user's
+  process.env.PI_CODING_AGENT_DIR = path.join(env.root, "agent");
+  process.env.HOME = env.root;
+  try {
+    await session.prompt("/agy usage");
+    assert.match(last().args[0], /^Gemini +█+░* 25% used, 57\.1% of time · resets 3d$/);
+    process.env.FAKE_USAGE_FAIL = "1";
+    await session.prompt("/agy usage");
+    assert.deepEqual(last().args, ["Couldn't get quota.\nError: not signed in", "error"]);
+  } finally {
+    delete process.env.FAKE_USAGE_FAIL;
+    process.env.HOME = home;
+    if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = agentDir;
+  }
 });

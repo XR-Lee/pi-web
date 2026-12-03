@@ -302,7 +302,7 @@ test("lost ACP session: new session with a bounded history transcript", async ()
   const prompt = env.prompts().at(-1).params.prompt;
   assert.match(prompt[0].text, /^<pi_conversation_history[\s\S]*remember kiwi[\s\S]*<\/pi_conversation_history>/);
   assert.equal(prompt.at(-1).text.endsWith("what fruit?"), true);
-  assert.ok(mock.calls.some((c) => c.method === "notify" && /no longer exists/.test(c.args[0])));
+  assert.ok(mock.calls.some((c) => c.method === "notify" && /earlier agy conversation is gone/.test(c.args[0])));
 });
 
 test("fork (new pi session id with copied history) gets its own ACP session plus replay", async () => {

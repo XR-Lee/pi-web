@@ -12,6 +12,7 @@ import { historyTranscript, inputsToBlocks, promptHash, REPLAY_MAX_CHARS, type A
 import { AcpProcess } from "../src/acp.ts";
 import { AcpSession, Runtime } from "../src/runtime.ts";
 import { TIMING, Turn } from "../src/turn.ts";
+import { readAccount, readSpend, usageReport, type Spend } from "../src/usage.ts";
 
 test("only subagent start/resume tool names get subagent cards", () => {
   assert.equal(isSubagentTool("mcp_pi_Agent"), true);
@@ -510,4 +511,71 @@ test("watchdog: a held reply is released after long silence, a silent prompt is 
 test("debug redaction replaces image bytes", () => {
   const r: any = redact({ prompt: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }] });
   assert.match(r.prompt[0].data, /^<image\/png 5B sha256:[0-9a-f]{12}>$/);
+});
+
+test("/agy usage: pace bars per window, the account's weekly spend scaled to a full week", async () => {
+  // shape of agy 1.5.x `agy usage --json`
+  const json = JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.96, reset_time: "2026-12-09T14:00:00Z" },
+      { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    ] },
+    { name: "Claude and GPT models", buckets: [{ id: "3p-weekly", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }] },
+  ] } } });
+  const now = Date.parse("2026-12-03T14:00:00Z"); // one day into the week
+  const at = (h: number) => Date.parse("2026-12-02T14:00:00Z") + h * 3_600_000;
+  const spend: Spend[] = [
+    { ts: at(2), pool: "gemini", tokens: 30e6, cost: 10 },
+    { ts: at(5), pool: "gemini", tokens: 99e6, cost: 99 }, // another account's
+    { ts: at(-1), pool: "gemini", tokens: 99e6, cost: 99 }, // before the window
+    { ts: at(8), pool: "3p", tokens: 99e6, cost: 99 }, // the other quota group
+  ];
+  assert.equal(usageReport(json, { now, spend, spans: [[at(0), at(4)], [at(6), now]], }), [
+    "Gemini      █░░░░░░░░░░░ 4% used, 14.3% of time · resets 6d",
+    "30M tok · $10.00 · week ≈ $250 · month ≈ $1000 · $0.33/M",
+    "Gemini 5h   0% used",
+    "Claude/GPT  unused",
+  ].join("\n"));
+  assert.equal(usageReport("not json", { now, spend }), undefined);
+  assert.equal(usageReport(JSON.stringify({ status: "ERROR" }), { now, spend }), undefined);
+
+  // agy-swap history: the last switch names the account; its spans run to the next switch
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-usage-")), "history.jsonl");
+  fs.writeFileSync(file, [
+    { at: "2026-12-02T14:00:00Z", kind: "switch", email: "a@x" },
+    { at: "2026-12-02T18:00:00Z", kind: "switch", email: "b@x" },
+    { at: "2026-12-02T20:00:00Z", kind: "switch", email: "a@x" },
+  ].map((e) => JSON.stringify(e)).join("\n") + "\nnot json\n");
+  assert.deepEqual(await readAccount(file, now), [[at(0), at(4)], [at(6), now]]);
+  assert.equal(await readAccount(file + ".missing", now), undefined);
+});
+
+test("/agy usage: spend counts each agy reply once, in the session that made it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-spend-"));
+  const t = (h: number) => Date.parse("2026-12-02T00:00:00Z") + h * 3_600_000;
+  const reply = (h: number, model = "gemini-4-neon", provider = "antigravity") => ({ type: "message", message: {
+    role: "assistant", provider, model, timestamp: t(h),
+    usage: { billed: { input: 1, cacheRead: 2, cacheWrite: 0, output: 3 }, cost: { total: 0.5 } },
+  } });
+  const write = (name: string, start: number, entries: any[], tail = "") => fs.writeFileSync(path.join(dir, name),
+    [{ type: "session", timestamp: new Date(t(start)).toISOString() }, ...entries].map((e) => JSON.stringify(e)).join("\n") + "\n" + tail);
+  write("parent.jsonl", 0, [reply(1), reply(2, "claude-opus-5-5")]);
+  // a fork copies the parent's replies before its own header; its own reply comes after
+  write("fork.jsonl", 3, [reply(1), reply(2, "claude-opus-5-5"), reply(4)], '{"type":"message","message":{"provider":"antigravity","bil');
+  // another provider's reply that quotes agy's provider name
+  write("other.jsonl", 0, [{ ...reply(5, "gpt-6"), message: { ...reply(5).message, provider: "openai", content: '"provider":"antigravity"' } }]);
+  for (const f of fs.readdirSync(dir)) fs.utimesSync(path.join(dir, f), new Date(t(9)), new Date(t(9))); // touched in the window, whatever today is
+  const spend = (await readSpend(dir, t(0))).sort((a, b) => a.ts - b.ts);
+  assert.deepEqual(spend.map((s) => [s.ts, s.pool, s.tokens, s.cost]), [[t(1), "gemini", 6, 0.5], [t(2), "3p", 6, 0.5], [t(4), "gemini", 6, 0.5]]);
+  assert.deepEqual(await readSpend(dir, t(3)), [{ ts: t(4), pool: "gemini", tokens: 6, cost: 0.5 }]);
+});
+
+test("/agy usage: a window agy reports without a fraction is unknown, not unused", () => {
+  const json = JSON.stringify({ command: { data: { groups: [{ name: "Claude and GPT models", buckets: [
+    { id: "3p-weekly", window: "weekly", reset_time: "1970-01-01T00:00:00Z" },
+    { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+  ] }] } } });
+  assert.equal(usageReport(json, { now: Date.now(), spend: [] }), "Claude/GPT     unknown\nClaude/GPT 5h  0% used");
+  // groups without windows are no report
+  assert.equal(usageReport(JSON.stringify({ command: { data: { groups: [{ name: "Gemini Models", buckets: [] }] } } }), { now: Date.now(), spend: [] }), undefined);
 });
