@@ -247,6 +247,12 @@ test("live Steps confirm agy dispatch only after the matching result is acknowle
   assert.equal(summary([batch, ack], waiting), "Delegated to Researcher");
   assert.equal(summary([batch, ack], running("other", "Ordinary tool")), "Ordinary tool");
   assert.equal(summary([batch, { ...ack, isError: true }], waiting), "agy subagent: Researcher");
+  const webBatch = {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: [{ type: "toolCall", toolCallId: "ws", toolName: "agy_tool", input: { title: '"foo" on Web', kind: "search", query: "foo" } }],
+  };
+  assert.equal(summary([webBatch], running("ws", "agy tool")), "web_search");
 });
 
 test("ordinary no-answer turns skip hidden slots and preserve ids and locate-window bookkeeping", () => {

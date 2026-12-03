@@ -2,6 +2,7 @@ import { getImageGenerationResult, IMAGE_TOOL_NAME } from "./image-generation";
 import { AGY_TODO_TOOL } from "./agy-todo";
 import { thinkingDurationSeconds } from "./message-display";
 import { isAgyDelegation, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "./tool-names";
+import { isBridgeFileMutation } from "./turn-written-files";
 import type { AssistantMessage, ToolResultMessage } from "./types";
 
 export interface TurnActivity {
@@ -63,8 +64,8 @@ export function summarizeTurnActivity(
     // A bridge's start call (pi-agy-acp's agy_tool) carries the run's card details instead of the name.
     else if (name === "Agent" || isAgyDelegation(block.toolName, result) || (!SKIP_TOOLS.has(name) && (result.details as { kind?: unknown } | undefined)?.kind === "pi-web-subagent")) activity.subagents += 1;
     else if (name === IMAGE_TOOL_NAME) { if (getImageGenerationResult(result.details)) activity.images += 1; }
-    // By the call's own name: only those are listed as written files. A catch-all's move or delete is not.
-    else if (!SKIP_TOOLS.has(name) && !isWriteToolName(block.toolName) && !isEditToolName(block.toolName) && !isApplyPatchToolName(block.toolName)) activity.tools += 1;
+    // Covered by `extractTurnWrittenFiles`: writes, edits, patches, and path-bearing bridge move/delete calls.
+    else if (!SKIP_TOOLS.has(name) && !isWriteToolName(block.toolName) && !isEditToolName(block.toolName) && !isApplyPatchToolName(block.toolName) && !isBridgeFileMutation(block.toolName, block.input)) activity.tools += 1;
   }
   return activity;
 }

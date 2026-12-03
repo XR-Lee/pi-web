@@ -35,8 +35,9 @@ import { editPreview } from "@/lib/edit-preview";
 import { parseApplyPatch } from "@/lib/apply-patch";
 import { agyDelegationLabel, displayToolName, isApplyPatchToolName, isEditToolName, isWriteToolName, toolPresentation } from "@/lib/tool-names";
 import { resolveLocalFilePath } from "@/lib/file-links";
-import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
-import { getFileLanguage } from "@/lib/file-types";
+import { encodeFilePathForApi, getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
+import { getFileLanguage, getImageMime } from "@/lib/file-types";
+import { TOOL_RESULT_IMAGE_MIMES } from "@/lib/tool-result-images";
 import { isThinkingExpandedByDefault, THINKING_EXPANDED_EVENT } from "@/lib/thinking-expansion-preference";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import { QuestionCard } from "./QuestionCard";
@@ -1228,7 +1229,7 @@ function BlockView({ block, searchTarget, toolResults, toolsNotRun, questionAnsw
       return <QuestionCard key={tc.toolCallId} block={tc} result={result} answer={questionAnswer} active={questionActive} onAnswer={onAnswer} />;
     }
     const duration = toolCallDurations?.get(tc.toolCallId);
-    return <ToolCallBlock block={tc} result={result} notRun={toolsNotRun} duration={duration} clock={toolClock} cwd={cwd} onOpenFile={onOpenFile} onOpenSession={onOpenSession} />;
+    return <ToolCallBlock block={tc} result={result} notRun={toolsNotRun} duration={duration} clock={toolClock} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} onOpenSession={onOpenSession} />;
   }
   return null;
 }
@@ -1408,10 +1409,11 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
   return details.kind === "pi-web-subagent" && typeof details.sessionId === "string";
 }
 
-export function ToolCallBlock({ block, result, notRun, duration, startTime, live, clock, cwd, onOpenFile, onOpenSession, defaultExpanded = false, label, labelTitle, headerExtra, footer }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; startTime?: number; live?: boolean; clock?: ToolClock; cwd?: string; onOpenFile?: (filePath: string) => void; onOpenSession?: (sessionId: string) => void; defaultExpanded?: boolean; label?: ReactNode; labelTitle?: string; headerExtra?: ReactNode; footer?: ReactNode }) {
+export function ToolCallBlock({ block, result, notRun, duration, startTime, live, clock, cwd, sessionId, onOpenFile, onOpenSession, defaultExpanded = false, label, labelTitle, headerExtra, footer }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; startTime?: number; live?: boolean; clock?: ToolClock; cwd?: string; sessionId?: string; onOpenFile?: (filePath: string) => void; onOpenSession?: (sessionId: string) => void; defaultExpanded?: boolean; label?: ReactNode; labelTitle?: string; headerExtra?: ReactNode; footer?: ReactNode }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [commandCopied, setCommandCopied] = useState(false);
+  const [failedPreviewSrc, setFailedPreviewSrc] = useState<string | null>(null);
   const writtenText = getWrittenFileText(block);
   const inputStr = writtenText ?? getToolCallInputText(block);
   const fieldInput = useMemo(() => expanded
@@ -1432,8 +1434,12 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   // A codemode script is shown as written, not as an escaped JSON string.
   const codemodeCode = !isStreamingInput && block.toolName === "codemode" && typeof block.input?.code === "string" ? block.input.code : undefined;
   const isEditTool = isEditToolName(block.toolName);
+  const resultDiff = result && !result.isError ? getResultDiff(result) : null;
   const pendingInput = expanded && isEditTool && !isStreamingInput && !result && !notRun ? block.input : null;
   const pendingDiff = useMemo(() => editPreview(pendingInput), [pendingInput]);
+  // Completed edits (e.g. agy multi-edit without an ACP diff block) fall back to the recorded edit hunks.
+  const completedEditInput = expanded && isEditTool && !isStreamingInput && result && !result.isError && !resultDiff ? block.input : null;
+  const completedFallbackDiff = useMemo(() => editPreview(completedEditInput), [completedEditInput]);
   // Codex-style patch tools carry the whole edit in a `patch` argument instead of
   // a `file_path`, so they render through the same split diff as `edit`.
   const isApplyPatchTool = isApplyPatchToolName(block.toolName);
@@ -1450,15 +1456,14 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
   const delegationLabel = agyDelegationLabel(block.toolName, block.input?.title, result, t);
   const task = delegationLabel && typeof block.input?.task === "string" ? block.input.task : undefined;
   const toolLabel = label ?? delegationLabel ?? (imageKind === "edit" ? t("image.edit") : imageKind === "generate" ? t("image.generate") : presentation.label);
-  const resultDiff = result && !result.isError ? getResultDiff(result) : null;
 
   // Result display
   const resultText = result
     ? result.content.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text).join("\n")
     : null;
   // A generated image has its own result card; its preview in content is for the model.
-  const unsupportedBy = block.toolName === "read" && isRecord(result?.details) ? result.details.imageUnsupportedByModel : undefined;
-  const resultImages = imageKind ? [] : getMessageImages(result?.content ?? []);
+  const unsupportedBy = presentation.as === "read" && isRecord(result?.details) ? result.details.imageUnsupportedByModel : undefined;
+  const embeddedImages = imageKind ? [] : getMessageImages(result?.content ?? []);
   const resultIsEmpty = resultText === null ? false : (resultText.trim() === "(no output)" || resultText.trim() === "");
   const isError = result?.isError ?? false;
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
@@ -1467,8 +1472,35 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
     ? { text: t("chat.planProgress", { completed: plan.completed, total: plan.steps.length }) }
     : getToolPreview(block, cwd);
   const previewPath = preview.path;
-  const opensFile = presentation.as.toLowerCase() === "read" || isEditTool || isWriteToolName(block.toolName);
+  const opensFile = presentation.as.toLowerCase() === "read"
+    || isEditTool
+    || isWriteToolName(block.toolName)
+    || (block.toolName === "agy_tool" && block.input?.kind === "move");
   const openablePath = previewPath && opensFile && !isError ? resolveLocalFilePath(previewPath, cwd) : null;
+  // Bridge read calls (e.g. agy_read) carry no base64 image in toolResult: preview bitmap files by path
+  // through /api/files without touching model context; hide cleanly if the file has since been removed.
+  // shortcut: skip UNC paths (//server/share) since encodeFilePathForApi strips leading empty segments;
+  // enable once /api/files supports round-tripping UNC paths.
+  const canPreviewReadPath = Boolean(openablePath && !openablePath.startsWith("//") && !openablePath.startsWith("\\\\"));
+  const readPreviewMime = presentation.as === "read" && result && !isError && embeddedImages.length === 0 && canPreviewReadPath && openablePath
+    ? getImageMime(openablePath)
+    : null;
+  const readPreviewUrl = readPreviewMime && TOOL_RESULT_IMAGE_MIMES.has(readPreviewMime) && openablePath
+    ? `/api/files/${encodeFilePathForApi(openablePath)}?type=read${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ""}`
+    : null;
+  const usesPathPreview = Boolean(readPreviewUrl && readPreviewUrl !== failedPreviewSrc);
+  const resultImages: ImageContent[] = usesPathPreview && readPreviewUrl && readPreviewMime
+    ? [{ type: "image", source: { type: "url", media_type: readPreviewMime, url: readPreviewUrl } }]
+    : embeddedImages;
+  // Strip mirror-only rendering metadata (`title`, `kind`) from expanded agy_tool arguments.
+  const visibleFieldInput = useMemo(() => {
+    if (task) return { [t("subagent.delegatedTask")]: task };
+    if (block.toolName === "agy_tool" && isRecord(fieldInput)) {
+      const entries = Object.entries(fieldInput).filter(([key]) => key !== "title" && key !== "kind");
+      return entries.length > 0 ? Object.fromEntries(entries) : null;
+    }
+    return fieldInput;
+  }, [block.toolName, fieldInput, task, t]);
 
   return (
     <div data-step-card="" className={isError ? "is-error" : undefined}>
@@ -1489,7 +1521,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
           {presentation.source && presentation.source !== "agy" && <span className="step-tag">{presentation.source}</span>}
           {isStreamingInput ? (
             <span className="step-preview">{t("chat.generatingToolInput")}</span>
-          ) : previewPath ? (
+          ) : previewPath && preview.text ? (
             <ToolPathPreview path={previewPath} cwd={cwd} />
           ) : (
             <span className="step-preview">{task?.slice(0, 120) ?? preview.text}</span>
@@ -1548,7 +1580,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {expanded && plan && <div className="step-body"><AgyTodoChecklist plan={plan} /></div>}
       {expanded && !plan && (isStreamingInput || !isEditTool || (!result && !notRun && !pendingDiff)) && !isApplyPatchTool && (
         writtenText === null && shellCommand === undefined && codemodeCode === undefined
-          ? <ToolArguments input={task ? { [t("subagent.delegatedTask")]: task } : fieldInput} fallback={inputStr} />
+          ? visibleFieldInput !== null && <ToolArguments input={visibleFieldInput} fallback={inputStr} />
           : <pre
           className="step-body"
           style={{
@@ -1599,12 +1631,29 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
             diff={resultDiff}
             fallbackPath={previewPath}
           />
+        ) : completedFallbackDiff ? (
+          <>
+            <PairedDiffResult
+              diff={{ files: completedFallbackDiff }}
+              fallbackPath={previewPath}
+            />
+            {(!resultIsEmpty || resultImages.length > 0) && (
+              <PairedResult
+                text={resultText ?? ""}
+                images={resultImages}
+                isEmpty={resultIsEmpty}
+                isError={isError}
+                onImageError={usesPathPreview ? setFailedPreviewSrc : undefined}
+              />
+            )}
+          </>
         ) : (
           <PairedResult
             text={resultText ?? ""}
             images={resultImages}
             isEmpty={resultIsEmpty}
             isError={isError}
+            onImageError={usesPathPreview ? setFailedPreviewSrc : undefined}
           />
         )
       )}
@@ -1615,7 +1664,7 @@ export function ToolCallBlock({ block, result, notRun, duration, startTime, live
       {!expanded && resultImages.length > 0 && (
         <div className="step-body" style={{ padding: "6px 10px 8px" }}>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            <ToolResultImages images={resultImages} thumbnails />
+            <ToolResultImages images={resultImages} thumbnails onImageError={usesPathPreview ? setFailedPreviewSrc : undefined} />
           </div>
         </div>
       )}
@@ -1734,9 +1783,9 @@ export function extractStreamedPatchArgument(rawInput: string | undefined): stri
   }
 }
 
-function ToolResultImages({ images, thumbnails = false }: { images: ImageContent[]; thumbnails?: boolean }) {
+function ToolResultImages({ images, thumbnails = false, onImageError }: { images: ImageContent[]; thumbnails?: boolean; onImageError?: (src: string) => void }) {
   const items = images.map((image) => ({ src: imageSource(image) })).filter((image) => image.src);
-  return <ImageGallery images={items} variant={thumbnails ? "thumb" : "figure"} />;
+  return <ImageGallery images={items} variant={thumbnails ? "thumb" : "figure"} onImageError={onImageError} />;
 }
 
 type ResultDiff = ({ text: string; files?: never } | { files: SplitDiffFile[]; text?: never }) & { hideLineNumbers?: boolean };
@@ -2226,11 +2275,12 @@ export function renderFullBlocks(text: string) {
   return parts;
 }
 
-function PairedResult({ text, images, isEmpty, isError }: {
+function PairedResult({ text, images, isEmpty, isError, onImageError }: {
   text: string;
   images: ImageContent[];
   isEmpty: boolean;
   isError: boolean;
+  onImageError?: (src: string) => void;
 }) {
   const { t } = useI18n();
   const showText = !isEmpty || images.length === 0;
@@ -2238,7 +2288,7 @@ function PairedResult({ text, images, isEmpty, isError }: {
     <div className="step-body">
       {images.length > 0 && (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: "10px", background: "var(--bg)" }}>
-          <ToolResultImages images={images} />
+          <ToolResultImages images={images} onImageError={onImageError} />
         </div>
       )}
       {showText && (

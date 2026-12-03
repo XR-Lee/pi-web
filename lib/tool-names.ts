@@ -47,8 +47,50 @@ export function displayToolName(toolName: string): string {
 }
 
 const MIRRORED_BUILTINS = new Set(["bash", "read", "edit", "write"]);
-// ACP tool kinds → the closest built-in glyph (ToolIcon matches "search"/"fetch" itself).
-const ACP_KIND_AS: Record<string, string> = { read: "read", edit: "edit", delete: "edit", move: "edit", search: "search", fetch: "fetch", execute: "bash" };
+// ACP tool kinds → the closest built-in glyph (ToolIcon matches "search"/"fetch"/"mcp__" itself).
+const ACP_KIND_AS: Record<string, string> = { read: "read", edit: "edit", delete: "edit", move: "edit", search: "search", fetch: "fetch", execute: "bash", mcp: "mcp__agy" };
+const WEB_SEARCH_TITLE_KINDS = new Set(["search", "fetch"]);
+
+const MOVE_TARGET_KEYS = ["destination", "Destination", "DestinationPath", "TargetPath", "NewPath", "newPath", "to", "To", "file_path", "path", "Path", "AbsolutePath"] as const;
+const DELETE_TARGET_KEYS = ["file_path", "path", "Path", "AbsolutePath", "TargetFile"] as const;
+
+/** Target path for a catch-all bridge (`*_tool`) move or delete call; supports both normalized and legacy keys. */
+export function bridgeMutationPath(toolName: string, input: Record<string, unknown> | undefined): string | null {
+  if (!input || !/^[a-z][a-z0-9]*_tool$/.test(toolName)) return null;
+  const kind = input.kind;
+  const keys = kind === "move" ? MOVE_TARGET_KEYS : kind === "delete" ? DELETE_TARGET_KEYS : null;
+  if (!keys) return null;
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return null;
+}
+
+/** Extract query from legacy agy `search_web` titles (`"\"...\" on Web"`). */
+export function extractAgyWebSearchQuery(title: unknown): string | null {
+  if (typeof title !== "string") return null;
+  const match = /^"([\s\S]+)"\s+on Web$/.exec(title.trim());
+  if (!match) return null;
+  const raw = match[1];
+  try {
+    const parsed = JSON.parse(`"${raw}"`);
+    return typeof parsed === "string" && parsed.trim() ? parsed : null;
+  } catch {
+    const fallback = raw.replace(/\\"/g, "\"");
+    return fallback.trim() ? fallback : null;
+  }
+}
+
+/** Normalize legacy agy external MCP titles (`Run mcp_<server>[_<hex>]_<tool>`) to `server/tool`. */
+function normalizeAgyMcpTitle(title: string): string | null {
+  const trimmed = title.trim();
+  const hashed = /^(?:(?:Run|Running)\s+)?mcp_([A-Za-z0-9_-]+?)_[0-9a-f]{8,16}_(.+)$/.exec(trimmed);
+  if (hashed) return hashed[1] === "pi" ? null : `${hashed[1]}/${hashed[2]}`;
+  const plain = /^(?:(?:Run|Running)\s+)?mcp_([A-Za-z0-9-]+?)_(.+)$/.exec(trimmed);
+  if (!plain || plain[1] === "pi") return null;
+  return `${plain[1]}/${plain[2]}`;
+}
 
 type ToolOutcome = Pick<ToolResultMessage, "details" | "isError">;
 
@@ -99,6 +141,16 @@ export function toolPresentation(toolName: string, input?: Record<string, unknow
   const match = /^([a-z][a-z0-9]*)_([a-z]+)$/.exec(toolName);
   if (match && MIRRORED_BUILTINS.has(match[2])) return { label: match[2], source: match[1], as: match[2] };
   if (match?.[2] === "tool" && typeof input?.title === "string" && input.title.trim()) {
+    const title = input.title.trim();
+    const kind = typeof input.kind === "string" ? input.kind : undefined;
+    // Never let a search-shaped title disguise an unknown or mutating ACP kind as a read-only fetch.
+    if (kind && WEB_SEARCH_TITLE_KINDS.has(kind) && extractAgyWebSearchQuery(title) !== null) {
+      return { label: "web_search", source: match[1], as: "fetch" };
+    }
+    const mcp = normalizeAgyMcpTitle(title);
+    if (mcp) {
+      return { label: mcp, source: match[1], as: "mcp__agy" };
+    }
     return { label: input.title, source: match[1], as: ACP_KIND_AS[String(input.kind)] ?? toolName };
   }
   return { label: displayToolName(toolName), as: toolName };

@@ -1,6 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./model-config-validation";
-import { toolPresentation } from "./tool-names";
 import { splitQuotedPrompt } from "./quoted-selection";
 import { PRESET_READ_ONLY } from "./tool-presets";
 
@@ -63,8 +62,10 @@ export function sideChatToolGuard(pi: ExtensionAPI): void {
   pi.on("tool_call", (event, ctx) => {
     if (SIDE_CHAT_TOOLS.includes(event.toolName)) return;
     if (!sideChatParentId(ctx.sessionManager.getHeader())) return;
-    const presentation = toolPresentation(event.toolName, isRecord(event.input) ? event.input : undefined);
-    if (presentation.source && ["read", "search", "fetch"].includes(presentation.as)) return;
+    // Check bridge operational identity/kind directly; never let display-only title inference bypass the guard.
+    const input: Record<string, unknown> | undefined = isRecord(event.input) ? event.input : undefined;
+    if (/^[a-z][a-z0-9]*_read$/.test(event.toolName)) return;
+    if (/^[a-z][a-z0-9]*_tool$/.test(event.toolName) && typeof input?.kind === "string" && ["read", "search", "fetch"].includes(input.kind)) return;
     return {
       block: true,
       reason: `${event.toolName} does not run in a side chat. Only ${SIDE_CHAT_TOOLS.join(", ")} run here: answer from the conversation.`,

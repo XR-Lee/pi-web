@@ -1,6 +1,6 @@
 import type { ToolCallContent } from "./types";
 import { truncateText } from "./truncate-text";
-import { toolPresentation } from "./tool-names";
+import { bridgeMutationPath, extractAgyWebSearchQuery, toolPresentation } from "./tool-names";
 
 function readable(value: unknown, separator = ", "): string | null {
   if (typeof value === "string") return value.trim() ? value : null;
@@ -24,22 +24,36 @@ function stripCwdPrefix(command: string, cwd?: string): string {
 export function getToolPreview(block: ToolCallContent, cwd?: string): { text: string; path?: string } {
   const input = block.input;
   if (!input || typeof input !== "object") return { text: "" };
+  const presentation = block.toolName ? toolPresentation(block.toolName, input) : undefined;
+  // A catch-all's label is its title and its kind is the icon: neither is repeated as the preview.
+  const isCatchAll = Boolean(block.toolName && /^[a-z][a-z0-9]*_tool$/.test(block.toolName) && typeof input.title === "string");
+  const title = isCatchAll && presentation?.label === input.title ? input.title as string : undefined;
+  const repeatsTitle = (value: string) => Boolean(title && title.includes(value.trim()));
+
+  // A bridge move/delete always targets its destination/deleted path, before generic query/pattern keys.
+  const mutationPath = block.toolName ? bridgeMutationPath(block.toolName, input) : null;
+  if (mutationPath) return { text: repeatsTitle(mutationPath) ? "" : mutationPath, path: mutationPath };
+
   for (const key of ["command", "pattern", "query"]) {
     const text = readable(input[key], key === "command" ? " " : ", ");
-    if (text) return { text: truncateText(key === "command" ? stripCwdPrefix(text, cwd) : text, 120) };
+    if (text && !repeatsTitle(text)) return { text: truncateText(key === "command" ? stripCwdPrefix(text, cwd) : text, 120) };
   }
+  // Legacy agy search_web records may only carry the query inside `title` ("\"...\" on Web").
+  const webQuery = isCatchAll && !title ? extractAgyWebSearchQuery(input.title) : null;
+  if (webQuery) return { text: truncateText(webQuery, 120) };
+
   for (const key of ["path", "file_path"]) {
     const path = input[key];
-    if (typeof path === "string" && path.trim()) return { text: path, path };
+    if (typeof path === "string" && path.trim() && !repeatsTitle(path)) return { text: path, path };
   }
-  // A catch-all's label is its title and its kind is the icon: neither is repeated as the preview.
-  const title = block.toolName && toolPresentation(block.toolName, input).label === input.title ? input.title as string : undefined;
-  const values = Object.entries(input).filter(([key]) => !title || key !== "kind").map(([, value]) => value);
+  const values = Object.entries(input)
+    .filter(([key]) => !isCatchAll || (key !== "kind" && key !== "title"))
+    .map(([, value]) => value);
   for (const value of values) {
     const text = readable(value);
-    if (text && !(title && typeof value === "string" && title.includes(value.trim()))) return { text: truncateText(text, 120) };
+    if (text && !repeatsTitle(text)) return { text: truncateText(text, 120) };
   }
-  if (title) return { text: "" };
+  if (isCatchAll) return { text: "" };
   let budget = 100;
   const nested = (value: unknown, depth = 0): string => {
     if (--budget < 0 || depth > 8) return "";

@@ -897,7 +897,7 @@ test("tool-result images render on a collapsed card, not only when expanded (#82
   );
   assert.ok(collapsed.length > 0, "expected a collapsed-card image block");
   assert.match(collapsed, /!expanded && resultImages\.length > 0/);
-  assert.match(collapsed, /<ToolResultImages images=\{resultImages\} thumbnails \/>/);
+  assert.match(collapsed, /<ToolResultImages images=\{resultImages\} thumbnails(?:\s[^>]*)?\/>/);
 
   // Both the collapsed and the expanded path must go through one implementation.
   const helperUses = source.match(/<ToolResultImages /g) ?? [];
@@ -953,4 +953,116 @@ test("paints █ runs as currentColor cells so LCD AA cannot stripe them", () =>
   assert.match(html("████ done"), /^<pre><span[^>]*><span style="color:transparent">████<\/span><\/span> done<\/pre>$/);
   assert.match(html("start █"), /start <span[^>]*><span style="color:transparent">█<\/span><\/span><\/pre>$/);
   assert.match(html("█ a █"), /transparent">█<\/span><\/span> a <span/);
+});
+
+test("agy_read renders bitmap image previews via /api/files with sessionId without duplicating embedded images", () => {
+  const renderRead = (path, result, props = {}) => renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToolCallBlock, {
+      block: { type: "toolCall", toolCallId: "r1", toolName: "agy_read", input: { path } },
+      result,
+      cwd: "/repo",
+      sessionId: "sess-1",
+      ...props,
+    }),
+  ));
+  const okText = { role: "toolResult", toolCallId: "r1", content: [{ type: "text", text: "Read /tmp/v5/v5grid3.png" }], isError: false };
+  const collapsed = renderRead("/tmp/v5/v5grid3.png", okText);
+  assert.match(collapsed, /image-gallery-image is-thumb/);
+  assert.match(collapsed, /\/api\/files\/tmp\/v5\/v5grid3\.png\?type=read&amp;sessionId=sess-1/);
+
+  const expanded = renderRead("/tmp/v5/v5grid3.png", okText, { defaultExpanded: true });
+  assert.match(expanded, /image-gallery-image is-figure/);
+
+  // Non-bitmap (.svg), UNC paths, errored, or pending reads must not synthesize an image preview.
+  assert.doesNotMatch(renderRead("/tmp/v5/icon.svg", okText), /image-gallery-image/);
+  assert.doesNotMatch(renderRead("//server/share/v5grid3.png", okText), /image-gallery-image/);
+  assert.doesNotMatch(renderRead("\\\\server\\share\\v5grid3.png", okText), /image-gallery-image/);
+  assert.doesNotMatch(renderRead("/tmp/v5/v5grid3.png", { ...okText, isError: true }), /image-gallery-image/);
+  assert.doesNotMatch(renderRead("/tmp/v5/v5grid3.png", undefined), /image-gallery-image/);
+
+  // Embedded image blocks keep precedence and are not duplicated by path preview.
+  const withEmbedded = {
+    role: "toolResult",
+    toolCallId: "r1",
+    content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }],
+    isError: false,
+  };
+  const embeddedHtml = renderRead("/tmp/v5/v5grid3.png", withEmbedded);
+  assert.equal((embeddedHtml.match(/image-gallery-image/g) ?? []).length, 1);
+  assert.doesNotMatch(embeddedHtml, /\/api\/files\//);
+});
+
+test("agy_tool cleans legacy search_web headers and hides internal title/kind fields when expanded", () => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "ws1",
+    toolName: "agy_tool",
+    input: {
+      query: '"market timing" OR "CPPI"',
+      domain: "example.com",
+      title: '"\\"market timing\\" OR \\"CPPI\\"" on Web',
+      kind: "search",
+    },
+  };
+  const result = { role: "toolResult", toolCallId: "ws1", content: [{ type: "text", text: "Results" }], isError: false };
+  const collapsed = renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToolCallBlock, { block, result }),
+  ));
+  assert.match(collapsed, />web_search</);
+  assert.doesNotMatch(collapsed, /on Web/);
+  // Query appears once in preview, not duplicated in the label.
+  assert.equal((collapsed.match(/market timing/g) ?? []).length, 1);
+
+  const expanded = renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToolCallBlock, { block, result, defaultExpanded: true }),
+  ));
+  assert.match(expanded, /<dt[^>]*>query<\/dt>/);
+  assert.match(expanded, /<dt[^>]*>domain<\/dt>/);
+  assert.doesNotMatch(expanded, /<dt[^>]*>title<\/dt>/);
+  assert.doesNotMatch(expanded, /<dt[^>]*>kind<\/dt>/);
+
+  // When only internal title/kind exist, skip the empty <dl> block entirely.
+  const emptyArgs = renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToolCallBlock, {
+      block: { type: "toolCall", toolCallId: "t2", toolName: "agy_tool", input: { title: "Think", kind: "think" } },
+      result,
+      defaultExpanded: true,
+    }),
+  ));
+  assert.doesNotMatch(emptyArgs, /data-tool-fields/);
+});
+
+test("completed agy_edit falls back to recorded multi-edit hunks when ACP supplies no patch", () => {
+  const html = renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToolCallBlock, {
+      block: {
+        type: "toolCall",
+        toolCallId: "me1",
+        toolName: "agy_edit",
+        input: {
+          path: "/repo/a.ts",
+          edits: [
+            { oldText: "drop-me", newText: "" },
+            { oldText: "", newText: "add-me" },
+          ],
+        },
+      },
+      result: { role: "toolResult", toolCallId: "me1", content: [{ type: "text", text: "Edited /repo/a.ts\n(diff omitted: 50000 chars)" }], isError: false },
+      defaultExpanded: true,
+    }),
+  ));
+  assert.match(html, /data-chat-diff-layout=/);
+  assert.match(html, /drop-me/);
+  assert.match(html, /add-me/);
+  assert.match(html, /diff omitted: 50000 chars/);
 });

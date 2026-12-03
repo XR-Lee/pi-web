@@ -200,8 +200,8 @@ const getPanelOverlay = () => window.matchMedia(PANEL_OVERLAY_QUERY).matches;
 const getServerPanelOverlay = () => false;
 
 const AGENT_PANEL_WIDTH = 420;
-// pi's built-in tools that never change a file; any other tool may (#1144).
-const READ_ONLY_TOOL_NAMES = new Set(PRESET_READ_ONLY);
+// Built-in and mirrored tools that never change a file; any other tool may (#1144).
+const READ_ONLY_TOOL_NAMES = new Set([...PRESET_READ_ONLY, "agy_read", "agy_todo"]);
 const EXPLORER_REFRESH_MS = 1000;
 const MOUNTED_FILE_VIEWERS = 3;
 const BRANCH_PANEL_WIDTH = 520;

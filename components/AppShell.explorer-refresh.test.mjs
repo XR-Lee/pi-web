@@ -9,7 +9,7 @@ const agentSession = await readFile(new URL("../hooks/useAgentSession.ts", impor
 
 test("a finished tool that can write asks the explorer to reload; read-only tools do not", () => {
   assert.match(appShell, /import \{ PRESET_READ_ONLY, type ToolEntry \} from "@\/lib\/tool-presets";/);
-  assert.match(appShell, /const READ_ONLY_TOOL_NAMES = new Set\(PRESET_READ_ONLY\);/);
+  assert.match(appShell, /const READ_ONLY_TOOL_NAMES = new Set\(\[\.\.\.PRESET_READ_ONLY, "agy_read", "agy_todo"\]\);/);
   assert.match(
     appShell,
     /const handleToolEnd = useCallback\(\(toolName: string\) => \{\s*if \(!READ_ONLY_TOOL_NAMES\.has\(toolName\)\) requestExplorerRefresh\(\);/,

@@ -1,7 +1,7 @@
 import type { AssistantContentBlock, ToolResultMessage } from "./types";
 import { applyPatchPaths } from "./apply-patch";
 import { resolveLocalFilePath } from "./file-links";
-import { isApplyPatchToolName, isEditToolName, isWriteToolName } from "./tool-names";
+import { bridgeMutationPath, isApplyPatchToolName, isEditToolName, isWriteToolName } from "./tool-names";
 
 export interface WrittenFile {
   /** Resolved absolute path of a file this turn wrote. */
@@ -10,6 +10,11 @@ export interface WrittenFile {
 
 function isFileWritingToolName(toolName: string): boolean {
   return isWriteToolName(toolName) || isEditToolName(toolName) || isApplyPatchToolName(toolName);
+}
+
+/** A catch-all bridge call (`*_tool`) whose ACP kind moves or deletes a file with a known path. */
+export function isBridgeFileMutation(toolName: string, input: Record<string, unknown> | undefined): boolean {
+  return bridgeMutationPath(toolName, input) !== null;
 }
 
 function readToolPath(input: Record<string, unknown> | undefined): string | null {
@@ -22,7 +27,9 @@ function readToolPath(input: Record<string, unknown> | undefined): string | null
  * Paths a call wrote. `apply_patch` has no path argument: the targets live inside
  * the patch document, and a `*** Move to:` target replaces the source path.
  */
-function readToolPaths(input: Record<string, unknown> | undefined): string[] {
+function readToolPaths(toolName: string, input: Record<string, unknown> | undefined): string[] {
+  const mutationTarget = bridgeMutationPath(toolName, input);
+  if (mutationTarget) return [mutationTarget];
   const single = readToolPath(input);
   if (single) return [single];
   const patch = typeof input?.patch === "string" ? input.patch : null;
@@ -49,13 +56,13 @@ export function extractTurnWrittenFiles(
 
   for (const block of content) {
     if (block.type !== "toolCall") continue;
-    if (!isFileWritingToolName(block.toolName)) continue;
+    if (!isFileWritingToolName(block.toolName) && !isBridgeFileMutation(block.toolName, block.input)) continue;
 
     // No result yet (still streaming) or the call failed — nothing was written.
     const result = toolResults?.get(block.toolCallId);
     if (!result || result.isError) continue;
 
-    for (const rawPath of readToolPaths(block.input)) {
+    for (const rawPath of readToolPaths(block.toolName, block.input)) {
       // Tool arguments are filesystem paths, not hrefs: preserve characters such
       // as #, ?, and :digits that have special meaning in links and source refs.
       const filePath = resolveLocalFilePath(rawPath, cwd);

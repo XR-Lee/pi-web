@@ -260,8 +260,49 @@ test("real agy 1.5.14 tool shapes map to pi-web friendly mirrors", async () => {
   assert.deepEqual(mirrorCall(write), { name: "agy_write", args: { path: "/w/hello.txt", content: "hi\n" } });
   const edit = mergeToolUpdate(undefined, { toolCallId: "e", name: "edit_file", kind: "edit", title: "File hello.txt", status: "in_progress", locations: [{ path: "/w/hello.txt" }], rawInput: { Path: "/w/hello.txt", Replacement: "hello world", Target: "hi" } });
   assert.deepEqual(mirrorCall(edit), { name: "agy_edit", args: { path: "/w/hello.txt", oldText: "hi", newText: "hello world" } });
-  const other = mergeToolUpdate(undefined, { toolCallId: "o", kind: "fetch", title: "Web search", rawInput: { query: "pi", huge: "x".repeat(900) } });
-  assert.deepEqual(mirrorCall(other), { name: "agy_tool", args: { title: "Web search", kind: "fetch", query: "pi" } });
+  const other = mergeToolUpdate(undefined, { toolCallId: "o", kind: "fetch", title: "Web search", rawInput: { query: "pi", nested: { page: 2 }, huge: "x".repeat(2500) } });
+  const mirroredOther = mirrorCall(other);
+  assert.equal(mirroredOther.name, "agy_tool");
+  assert.equal(mirroredOther.args.title, "Web search");
+  assert.equal(mirroredOther.args.kind, "fetch");
+  assert.equal(mirroredOther.args.query, "pi");
+  assert.equal(mirroredOther.args.nested, '{"page":2}');
+  assert.match(mirroredOther.args.huge, /^x{2000}… \(truncated, 2500 chars\)$/);
+  // search_web, code search, external MCP, multi-edit, and move/delete normalization
+  const webSearch = mergeToolUpdate(undefined, {
+    toolCallId: "ws", name: "search_web", kind: "search",
+    title: '"\\"market timing\\" OR \\"CPPI\\"" on Web',
+    rawInput: { query: '"market timing" OR "CPPI"' },
+  });
+  assert.deepEqual(mirrorCall(webSearch), { name: "agy_tool", args: { query: '"market timing" OR "CPPI"', title: "web_search", kind: "fetch" } });
+  const grep = mergeToolUpdate(undefined, { toolCallId: "g", name: "grep_search", kind: "search", title: "Search foo", rawInput: { Query: "foo", SearchPath: "/src" } });
+  assert.deepEqual(mirrorCall(grep), { name: "agy_tool", args: { query: "foo", path: "/src", title: "grep", kind: "search" } });
+  const extMcp = mergeToolUpdate(undefined, { toolCallId: "m1", name: "mcp_my_server_9f9e3b21_search_code", kind: "execute", title: '"secret" on Web', status: "completed", rawInput: { query: "abc", filters: ["ts"] }, rawOutput: { output: "Created At: now\nCommand exited with code 0.\n\nCommand output:\nraw mcp body", exitCode: 2 }, content: [{ type: "content", content: { type: "text", text: "Created At: now\nCommand exited with code 0.\n\nCommand output:\nraw mcp body" } }] });
+  assert.deepEqual(mirrorCall(extMcp), { name: "agy_tool", args: { query: "abc", filters: '["ts"]', title: "my_server/search_code", kind: "mcp" } });
+  const extMcpRes = await mirrorResult(extMcp);
+  assert.equal(extMcpRes.isError, false);
+  assert.match(extMcpRes.content[0].text, /^Created At: now/);
+  const callMcp = mergeToolUpdate(undefined, { toolCallId: "m2", name: "call_mcp_tool", kind: "execute", title: "Run call_mcp_tool", rawInput: { ServerName: "docs", ToolName: "lookup", Arguments: { topic: "hooks", title: "Fix login", kind: "bug", ToolName: "inner" } } });
+  assert.deepEqual(mirrorCall(callMcp), { name: "agy_tool", args: { topic: "hooks", ToolName: "inner", arguments: '{"title":"Fix login","kind":"bug"}', title: "docs/lookup", kind: "mcp" } });
+  // call_mcp_tool announced before arguments arrive still mirrors as MCP, never agy_bash.
+  const earlyMcp = mergeToolUpdate(undefined, { toolCallId: "m3", name: "call_mcp_tool", kind: "execute", title: "Run call_mcp_tool" });
+  assert.deepEqual(mirrorCall(earlyMcp), { name: "agy_tool", args: { title: "Run call_mcp_tool", kind: "mcp" } });
+  // Neither a search-shaped title nor a built-in name overrides a mutating/absent operational kind.
+  const delTitled = mergeToolUpdate(undefined, { toolCallId: "d1", kind: "delete", title: '"foo" on Web', rawInput: { Path: "/w/a.ts" } });
+  assert.deepEqual(mirrorCall(delTitled), { name: "agy_tool", args: { path: "/w/a.ts", title: "delete", kind: "delete" } });
+  const delBuiltin = mergeToolUpdate(undefined, { toolCallId: "d2", name: "list_dir", kind: "delete", title: "Delete", rawInput: { Path: "/w/a.ts" } });
+  assert.deepEqual(mirrorCall(delBuiltin), { name: "agy_tool", args: { path: "/w/a.ts", title: "ls", kind: "delete" } });
+  const unknownTitled = mergeToolUpdate(undefined, { toolCallId: "u1", title: '"secret" on Web', rawInput: {} });
+  assert.deepEqual(mirrorCall(unknownTitled), { name: "agy_tool", args: { title: '"secret" on Web' } });
+  // Multi-edit preserves per-hunk pairs including pure deletions ("") and insertions ("").
+  const multiEdit = mergeToolUpdate(undefined, {
+    toolCallId: "me", name: "edit_file", kind: "edit", title: "File a.ts",
+    locations: [{ path: "/w/a.ts" }],
+    rawInput: { Path: "/w/a.ts", Edits: [{ Target: "drop-me", Replacement: "" }, { Target: "", Replacement: "add-me" }] },
+  });
+  assert.deepEqual(mirrorCall(multiEdit), { name: "agy_edit", args: { path: "/w/a.ts", edits: [{ oldText: "drop-me", newText: "" }, { oldText: "", newText: "add-me" }] } });
+  const move = mergeToolUpdate(undefined, { toolCallId: "mv", kind: "move", title: "Move file", rawInput: { SourcePath: "/w/a.ts", DestinationPath: "/w/b.ts" } });
+  assert.deepEqual(mirrorCall(move), { name: "agy_tool", args: { source: "/w/a.ts", destination: "/w/b.ts", path: "/w/b.ts", title: "move", kind: "move" } });
   // agy's built-in subagent (shape from agy 1.5.20): show the task even when long, and say what pi cannot see
   const task = "Read x.txt and summarize it. ".repeat(30);
   const sub = mergeToolUpdate(undefined, { toolCallId: "s", name: "invoke_subagent", kind: "other", title: "Run invoke_subagent", status: "completed", rawInput: { Prompt: task, Role: "Codebase Researcher", TypeName: "research" } });

@@ -74,6 +74,8 @@ const AGY_SUBAGENT_NOTE = "Dispatched to an agy built-in subagent. It runs insid
 const MAX_WRITE_PREVIEW = 32_000;
 const MAX_EDIT_ARG = 24_000;
 const MAX_PATCH_CHARS = 40_000;
+const MAX_TOOL_ARG_CHARS = 2_000;
+const MAX_TOOL_ARGS_TOTAL = 8_000;
 
 // V8 slices can retain the entire tool output. Copy only the displayed UTF-16 code units.
 function copySlice(text: string, start: number, end?: number): string {
@@ -87,7 +89,94 @@ function preview(text: string, limit: number): string {
 const previewAliases = new Map(Object.entries({
   Query: "query", Url: "query", URL: "query", Pattern: "pattern", Glob: "pattern",
   SearchPath: "path", SearchDirectory: "path", Directory: "path", Path: "path", AbsolutePath: "path",
+  Destination: "destination", DestinationPath: "destination", TargetPath: "destination", NewPath: "destination", To: "destination",
+  Source: "source", SourcePath: "source", OldPath: "source", From: "source",
 }));
+
+/** Known agy built-in non-file/shell tools → short pi-web labels and canonical ACP kinds. */
+const BUILTIN_TOOL_META: Record<string, { title: string; kind?: string }> = {
+  search_web: { title: "web_search", kind: "fetch" },
+  web_search: { title: "web_search", kind: "fetch" },
+  read_url_content: { title: "web_fetch", kind: "fetch" },
+  web_fetch: { title: "web_fetch", kind: "fetch" },
+  fetch_content: { title: "web_fetch", kind: "fetch" },
+  grep_search: { title: "grep", kind: "search" },
+  find_by_name: { title: "find", kind: "search" },
+  list_dir: { title: "ls", kind: "search" },
+};
+
+/** Extract query from agy's `"\"...\" on Web"` style search_web titles. */
+function webSearchTitleQuery(title: string | undefined): string | undefined {
+  if (!title) return undefined;
+  const m = /^"([\s\S]+)"\s+on Web$/.exec(title.trim());
+  if (!m) return undefined;
+  const raw = m[1];
+  try { return JSON.parse(`"${raw}"`); } catch { return raw.replace(/\\"/g, "\""); }
+}
+
+/** Format agy's external MCP tool name (`mcp_<server>[_<hex>]_<tool>` or `call_mcp_tool`) as `server/tool`. */
+function externalMcpTitle(name: string | undefined, input: Record<string, any>, fallbackTitle?: string): string | undefined {
+  if (name === "call_mcp_tool") {
+    const server = pick(input, "ServerName", "serverName", "server");
+    const tool = pick(input, "ToolName", "toolName", "tool");
+    if (typeof server === "string" && typeof tool === "string") return `${server}/${tool}`;
+    if (typeof tool === "string") return tool;
+    // Recognize call_mcp_tool even when announced before rawInput arrives so it never locks in as agy_bash.
+    return fallbackTitle?.trim() || "mcp";
+  }
+  if (!name || isSubagentTool(name) || followupTitle(name)) return undefined;
+  // Prefer the hash-delimited boundary first so server names containing underscores split cleanly.
+  const hashed = /^mcp_([A-Za-z0-9_-]+?)_[0-9a-f]{8,16}_(.+)$/.exec(name);
+  if (hashed) return `${hashed[1]}/${hashed[2]}`;
+  const plain = /^mcp_([A-Za-z0-9-]+?)_(.+)$/.exec(name);
+  return plain ? `${plain[1]}/${plain[2]}` : undefined;
+}
+
+function serializeToolArg(value: unknown, budget: number): string | number | boolean | undefined {
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    if (!value) return value;
+    const limit = Math.min(MAX_TOOL_ARG_CHARS, budget);
+    if (limit <= 0) return undefined;
+    return value.length <= limit ? value : copySlice(value, 0, limit) + `… (truncated, ${value.length} chars)`;
+  }
+  if (value && typeof value === "object") {
+    try {
+      const json = JSON.stringify(value);
+      if (!json || json === "{}" || json === "[]") return undefined;
+      const limit = Math.min(MAX_TOOL_ARG_CHARS, budget);
+      if (limit <= 0) return undefined;
+      return json.length <= limit ? json : copySlice(json, 0, limit) + `… (truncated, ${json.length} chars)`;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function pickDefined(obj: Record<string, any>, ...keys: string[]): string | undefined {
+  for (const k of keys) if (obj[k] !== undefined && obj[k] !== null) return String(obj[k]);
+  return undefined;
+}
+
+function multiEditArgs(input: Record<string, any>): { oldText: string; newText: string }[] | undefined {
+  const list = input.Edits ?? input.edits ?? input.ReplacementChunks;
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  const edits: { oldText: string; newText: string }[] = [];
+  let budget = MAX_EDIT_ARG;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const oldVal = pickDefined(item, "Target", "TargetContent", "old_string", "oldText");
+    const newVal = pickDefined(item, "Replacement", "ReplacementContent", "new_string", "newText");
+    if (oldVal === undefined && newVal === undefined) continue;
+    const oldText = preview(oldVal ?? "", Math.max(0, budget));
+    const newText = preview(newVal ?? "", Math.max(0, budget));
+    edits.push({ oldText, newText });
+    budget -= oldText.length + newText.length;
+    if (budget <= 0) break;
+  }
+  return edits.length > 0 ? edits : undefined;
+}
 
 function stepEntries(s: ToolState) {
   const steps = s.rawInput?.steps;
@@ -95,25 +184,35 @@ function stepEntries(s: ToolState) {
   return steps.map((step) => ({ content: step?.title, status: step?.status === "done" ? "completed" : step?.status }));
 }
 
+function isSpecialMirror(s: ToolState, input: Record<string, any>): boolean {
+  return Boolean(externalMcpTitle(s.name, input, s.title) || isSubagentTool(s.name) || followupTitle(s.name));
+}
+
 /** pi tool name + arguments for a mirror call. Arguments only drive pi-web's display. */
 export function mirrorCall(s: ToolState): { name: string; args: Record<string, any> } {
   const entries = stepEntries(s);
   if (entries) return { name: "agy_todo", args: { entries } };
   const input = inputOf(s);
-  if (s.kind === "execute") {
+  const mcpTitle = externalMcpTitle(s.name, input, s.title);
+  const special = isSpecialMirror(s, input);
+  // Explicit MCP / subagent identities take precedence over generic ACP kinds (e.g. call_mcp_tool with kind="execute").
+  if (s.kind === "execute" && !special) {
     const command = pick(input, "CommandLine", "command", "Command", "cmd") ?? s.title ?? "";
     return { name: "agy_bash", args: { command: String(command) } };
   }
-  if (s.kind === "edit") {
+  if (s.kind === "edit" && !special) {
     const d = diffBlock(s);
     const path = primaryPath(s) ?? s.title ?? "";
+    const multi = d?.oldText ? undefined : multiEditArgs(input);
+    if (multi) return { name: "agy_edit", args: { path, edits: multi } };
     const oldText = d?.oldText ?? pick(input, "Target", "TargetContent", "old_string", "oldText");
     const newText = d?.newText ?? pick(input, "Replacement", "ReplacementContent", "new_string", "newText");
-    if (oldText != null && oldText !== "") return { name: "agy_edit", args: { path, oldText: preview(String(oldText), MAX_EDIT_ARG), newText: preview(String(newText ?? ""), MAX_EDIT_ARG) } };
+    const isEdit = (oldText != null && oldText !== "") || s.name === "edit_file" || s.name === "multi_replace_file_content" || s.name === "replace_file_content";
+    if (isEdit) return { name: "agy_edit", args: { path, oldText: preview(String(oldText ?? ""), MAX_EDIT_ARG), newText: preview(String(newText ?? ""), MAX_EDIT_ARG) } };
     const content = d?.newText ?? pick(input, "Content", "content", "CodeContent") ?? "";
     return { name: "agy_write", args: { path, content: preview(String(content), MAX_WRITE_PREVIEW) } };
   }
-  if (s.kind === "read") {
+  if (s.kind === "read" && !special) {
     const args: Record<string, any> = { path: primaryPath(s) ?? s.title ?? "" };
     const start = input.StartLine ?? input.startLine;
     const end = input.EndLine ?? input.endLine;
@@ -129,17 +228,56 @@ export function mirrorCall(s: ToolState): { name: string; args: Record<string, a
     if (s.kind) args.kind = s.kind;
     return { name: "agy_tool", args };
   }
-  const title = isSubagentTool(s.name) ? `pi agent: ${input.description || input.subagent_type || input.resume || "task"}` : followupTitle(s.name) ?? s.title;
+  const builtinMeta = s.name ? BUILTIN_TOOL_META[s.name] : undefined;
+  // Only refine kind between read-only search/fetch when ACP already declared search/fetch;
+  // never overwrite a mutating or absent operational kind with a read-only kind.
+  const declaredSearchOrFetch = s.kind === "search" || s.kind === "fetch";
+  const webQuery = !mcpTitle && declaredSearchOrFetch ? webSearchTitleQuery(s.title) : undefined;
+  const effectiveKind = mcpTitle
+    ? "mcp"
+    : declaredSearchOrFetch
+      ? (builtinMeta?.kind ?? (webQuery ? "fetch" : s.kind))
+      : s.kind;
+  const title = isSubagentTool(s.name)
+    ? `pi agent: ${input.description || input.subagent_type || input.resume || "task"}`
+    : followupTitle(s.name)
+      ?? mcpTitle
+      ?? builtinMeta?.title
+      ?? (webQuery ? "web_search" : undefined)
+      ?? (s.kind === "move" || s.kind === "delete" ? s.kind : s.title);
   const args: Record<string, any> = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (k === "toolSummary" || k === "title" || k === "kind") continue;
-    if (!["string", "number", "boolean"].includes(typeof v) || String(v).length > 500) continue;
-    const alias = previewAliases.get(k);
-    if (alias) args[alias] ??= v;
-    else args[k] = v;
+  let budget = MAX_TOOL_ARGS_TOTAL;
+  const isMcpInnerArgs = s.name === "call_mcp_tool" && input.Arguments && typeof input.Arguments === "object" && !Array.isArray(input.Arguments);
+  const sourceEntries = isMcpInnerArgs ? Object.entries(input.Arguments) : Object.entries(input);
+  const reservedConflicts: Record<string, unknown> = {};
+  for (const [k, v] of sourceEntries) {
+    if (!isMcpInnerArgs && k === "toolSummary") continue;
+    if (!isMcpInnerArgs && s.name === "call_mcp_tool" && ["ServerName", "serverName", "ToolName", "toolName"].includes(k)) continue;
+    const serialized = serializeToolArg(v, budget);
+    if (serialized === undefined) continue;
+    budget -= String(serialized).length;
+    if (k === "title" || k === "kind") {
+      // Preserve legitimate remote MCP arguments whose names collide with mirror metadata.
+      if (isMcpInnerArgs || mcpTitle) reservedConflicts[k] = serialized;
+      if (budget <= 0) break;
+      continue;
+    }
+    const alias = typeof serialized === "string" ? previewAliases.get(k) : undefined;
+    if (alias) args[alias] ??= serialized;
+    else args[k] = serialized;
+    if (budget <= 0) break;
+  }
+  if (Object.keys(reservedConflicts).length > 0) {
+    const merged = args.arguments !== undefined ? { arguments: args.arguments, ...reservedConflicts } : reservedConflicts;
+    args.arguments = serializeToolArg(merged, Math.max(budget, 500));
+  }
+  if (webQuery && args.query === undefined) args.query = serializeToolArg(webQuery, Math.max(budget, 500));
+  if ((effectiveKind === "move" || effectiveKind === "delete") && args.path === undefined) {
+    const p = primaryPath(s) ?? args.destination ?? args.source;
+    if (typeof p === "string" && p) args.path = p;
   }
   args.title = title ?? s.name ?? s.kind ?? "tool";
-  if (s.kind) args.kind = s.kind;
+  if (effectiveKind) args.kind = effectiveKind;
   return { name: "agy_tool", args };
 }
 
@@ -181,7 +319,8 @@ export async function mirrorResult(s: ToolState): Promise<MirrorResult> {
   }
   let text = textOf(s);
   let isError = s.status === "failed";
-  if (s.kind === "execute") {
+  const special = isSpecialMirror(s, inputOf(s));
+  if (s.kind === "execute" && !special) {
     if (/^(Created At:|Command exited with code)/.test(text)) text = text.replace(COMMAND_PREAMBLE, "");
     text = text.replace(/\r\n/g, "\n");
     const exit = s.rawOutput?.exit_code ?? s.rawOutput?.exitCode;
@@ -190,7 +329,7 @@ export async function mirrorResult(s: ToolState): Promise<MirrorResult> {
       if (exit !== 0) { isError = true; notes.push(`exit ${exit}`); }
     }
     if (!text.trim() || text.trim() === "No output from the command.") text = "(no output)";
-  } else if (s.kind === "edit") {
+  } else if (s.kind === "edit" && !special) {
     const patch = await patchFor(s);
     text = text.trim() || (isError ? "Edit failed" : `Edited ${primaryPath(s) ?? ""}`);
     if (patch && patch.patch.length > MAX_PATCH_CHARS) notes.push(`(diff omitted: ${patch.patch.length} chars; open the file to view changes)`);
@@ -202,9 +341,9 @@ export async function mirrorResult(s: ToolState): Promise<MirrorResult> {
     text = AGY_SUBAGENT_NOTE; // "completed" only means dispatched
   } else if (!text.trim()) {
     const p = primaryPath(s);
-    text = isError ? "Failed" : s.kind === "read" && p ? `Read ${p}` : planMarkdown(stepEntries(s) ?? []) || "Done";
+    text = isError ? "Failed" : s.kind === "read" && !special && p ? `Read ${p}` : planMarkdown(stepEntries(s) ?? []) || "Done";
   }
-  text = clip(text, s.kind === "execute");
+  text = clip(text, s.kind === "execute" && !special);
   if (notes.length) text = `${text}\n${notes.join(" ")}`;
   return { content: [{ type: "text", text }], details, isError };
 }

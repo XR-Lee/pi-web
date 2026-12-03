@@ -717,6 +717,10 @@ function liveProcessSummary(
       const title = (call?.type === "toolCall" ? call.input?.title : undefined) ?? tool.label;
       const delegation = agyDelegationLabel(tool.name, title, toolResults.get(tool.id), t);
       if (delegation) return delegation;
+      if (call?.type === "toolCall") {
+        const label = toolPresentation(tool.name, call.input).label;
+        if (label !== tool.name) return label;
+      }
     }
     return imageStepLabel(tool.name, undefined, t) ?? tool.label ?? toolPresentation(tool.name).label;
   }
